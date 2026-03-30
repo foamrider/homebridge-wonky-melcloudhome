@@ -1,7 +1,7 @@
 import type { Logger } from "homebridge";
 
 import { MelCloudAuth } from "./auth";
-import type { HttpClient } from "../utils/http";
+import type { HttpClient, HttpResponse } from "../utils/http";
 import type { AtaUnit, AtwUnit, MelCloudUnit } from "../types";
 import {
   ATA_DEFAULT_CAPABILITIES,
@@ -11,6 +11,11 @@ import {
 } from "../utils/mapping";
 
 const BASE_URL = "https://melcloudhome.com";
+
+type StoredCredentials = {
+  email: string;
+  password: string;
+};
 
 type UserContext = {
   buildings?: Array<Record<string, unknown>>;
@@ -83,10 +88,18 @@ const parseSettings = (settings: unknown): Record<string, string> => {
   return parsed;
 };
 
+export class MelCloudSessionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MelCloudSessionError";
+  }
+}
+
 export class MelCloudClient {
   private readonly log: Logger;
   private readonly http: HttpClient;
   private readonly auth: MelCloudAuth;
+  private credentials?: StoredCredentials;
 
   constructor(log: Logger, http: HttpClient) {
     this.log = log;
@@ -95,25 +108,24 @@ export class MelCloudClient {
   }
 
   async login(email: string, password: string): Promise<void> {
+    this.credentials = { email, password };
     await this.auth.login(email, password);
   }
 
   private async getUserContext(): Promise<UserContext> {
-    const response = await this.http.request({
-      method: "GET",
-      url: `${BASE_URL}/api/user/context`,
-      headers: {
-        Accept: "application/json",
-        "x-csrf": "1",
-        Referer: `${BASE_URL}/dashboard`,
-      },
+    return this.withSessionRecovery(async () => {
+      const response = await this.http.request({
+        method: "GET",
+        url: `${BASE_URL}/api/user/context`,
+        headers: {
+          Accept: "application/json",
+          "x-csrf": "1",
+          Referer: `${BASE_URL}/dashboard`,
+        },
+      });
+
+      return this.parseJsonResponse<UserContext>(response);
     });
-
-    if (response.status === 401) {
-      throw new Error("Unauthorized");
-    }
-
-    return JSON.parse(response.text) as UserContext;
   }
 
   async setAtaPower(unitId: string, power: boolean): Promise<void> {
@@ -317,34 +329,88 @@ export class MelCloudClient {
     path: string,
     payload?: Record<string, unknown>,
   ): Promise<unknown> {
-    const response = await this.http.request({
-      method,
-      url: `${BASE_URL}${path}`,
-      headers: {
-        Accept: "application/json",
-        "x-csrf": "1",
-        Referer: `${BASE_URL}/dashboard`,
-        ...(payload ? { "Content-Type": "application/json" } : {}),
-      },
-      body: payload ? JSON.stringify(payload) : undefined,
-    });
+    return this.withSessionRecovery(async () => {
+      const response = await this.http.request({
+        method,
+        url: `${BASE_URL}${path}`,
+        headers: {
+          Accept: "application/json",
+          "x-csrf": "1",
+          Referer: `${BASE_URL}/dashboard`,
+          ...(payload ? { "Content-Type": "application/json" } : {}),
+        },
+        body: payload ? JSON.stringify(payload) : undefined,
+      });
 
+      this.assertApiResponse(response);
+
+      if (!response.text) {
+        return null;
+      }
+
+      try {
+        return JSON.parse(response.text) as unknown;
+      } catch {
+        return response.text;
+      }
+    });
+  }
+
+  private async withSessionRecovery<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (!(error instanceof MelCloudSessionError)) {
+        throw error;
+      }
+
+      this.log.warn("Session expired; re-authenticating.");
+      await this.reauthenticate();
+      return run();
+    }
+  }
+
+  private async reauthenticate(): Promise<void> {
+    if (!this.credentials) {
+      throw new Error("MELCloud session recovery requires stored credentials.");
+    }
+
+    await this.auth.login(this.credentials.email, this.credentials.password);
+  }
+
+  private parseJsonResponse<T>(response: HttpResponse): T {
+    this.assertApiResponse(response);
+
+    try {
+      return JSON.parse(response.text) as T;
+    } catch (error) {
+      throw new Error(`Invalid MELCloud JSON response: ${String(error)}`);
+    }
+  }
+
+  private assertApiResponse(response: HttpResponse): void {
     if (response.status === 401) {
-      throw new Error("Unauthorized");
+      throw new MelCloudSessionError("Unauthorized");
     }
 
     if (response.status >= 400) {
       throw new Error(`API error ${response.status}`);
     }
 
-    if (!response.text) {
-      return null;
+    if (this.isHtmlResponse(response)) {
+      throw new MelCloudSessionError("MELCloud returned HTML instead of API data.");
+    }
+  }
+
+  // Detect the login page or other document responses that should never count as API success.
+  private isHtmlResponse(response: HttpResponse): boolean {
+    const contentType = response.headers["content-type"]?.toLowerCase() ?? "";
+    const body = response.text.trimStart();
+
+    if (contentType.includes("text/html")) {
+      return true;
     }
 
-    try {
-      return JSON.parse(response.text) as unknown;
-    } catch {
-      return response.text;
-    }
+    return body.startsWith("<!DOCTYPE") || body.startsWith("<html");
   }
 }
