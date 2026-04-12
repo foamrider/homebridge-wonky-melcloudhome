@@ -4,7 +4,7 @@
 
 Homebridge platform plugin for Mitsubishi Electric [MELCloud Home](https://melcloudhome.com) devices. Exposes Air-to-Air (ATA) and Air-to-Water (ATW) heat pump units to Apple HomeKit via Homebridge.
 
-The authentication and API patterns are based on the [melcloudhome](https://github.com/frigidaire/melcloudhome) Home Assistant integration (MIT licensed).
+The authentication and API patterns are based on the [andrew-blake/melcloudhome](https://github.com/andrew-blake/melcloudhome) Home Assistant integration (MIT licensed).
 
 ## Supported Devices
 
@@ -67,11 +67,11 @@ The Homebridge UI config schema is included for visual configuration.
 
 ## How It Works
 
-- Authenticates via the MELCloud Home Cognito-based login flow (browser-like OAuth with cookie session)
-- Discovers all ATA and ATW units from the user context API
+- Authenticates via the MELCloud Home mobile BFF OAuth PKCE flow
+- Discovers all ATA and ATW units from the mobile BFF context API
 - Polls device state at a configurable interval
 - Sends control commands via PUT requests to the MELCloud API
-- Re-authenticates automatically on session expiry (401)
+- Refreshes bearer tokens automatically and falls back to re-login on auth expiry
 - All requests are paced with a minimum 500ms interval to avoid rate limiting
 
 ## Limitations
@@ -81,7 +81,7 @@ The Homebridge UI config schema is included for visual configuration.
 - ATW flow temperature and curve modes are not exposed
 - Vertical vane control is limited to swing on/off (no positional control)
 - No horizontal vane control
-- Session lifetime is ~8 hours; the plugin handles re-authentication but there may be brief gaps
+- The MELCloud Home auth/API flow may change again upstream, which could require future maintenance
 
 ## License
 

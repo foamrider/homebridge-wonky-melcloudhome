@@ -1,131 +1,122 @@
-# MELCloud Home reference notes
+# Overview
+This document summarizes the MELCloud Home API behavior that the Homebridge plugin now targets after migrating away from the legacy `melcloudhome.com` browser session flow.
 
-## Scope
+The current plugin uses the MELCloud Home mobile BFF API with OAuth 2.0 PKCE authentication. The notes below are based on the `andrew-blake/melcloudhome` reference integration plus the current plugin implementation in this repository.
 
-This summarizes API behavior from the `melcloudhome` Home Assistant integration and docs, to inform a Homebridge plugin implementation.
+## Example: current request flow
 
-## License
+```text
+Homebridge start
+  -> OAuth PKCE login against auth.melcloudhome.com
+  -> Bearer token acquired
+  -> GET https://mobile.bff.melcloudhome.com/context
+  -> map ATA / ATW units into existing HomeKit accessories
+  -> PUT https://mobile.bff.melcloudhome.com/ataunit/{id}
+  -> PUT https://mobile.bff.melcloudhome.com/atwunit/{id}
+```
 
-- `melcloudhome` is MIT licensed. Reuse of patterns and documentation is permitted with attribution per the license.
+# Logical Branching
+
+## Branch: Fresh login
+The plugin performs OAuth PKCE login via `auth.melcloudhome.com`, including PAR, Cognito credential submission, callback extraction, and token exchange.
+
+## Branch: Access token expired
+The plugin tries refresh-token recovery first. If refresh fails for auth reasons, it falls back to a full login using the configured email/password.
+
+## Branch: API returns HTML instead of JSON
+Treat this as an auth/session problem, not as a successful response. This protects HomeKit from false “command succeeded” states.
+
+## Branch: API returns 429
+Treat this as rate limiting. Keep cached accessories and avoid retry storms.
+
+## Branch: API returns 5xx
+Treat this as MELCloud Home service unavailability. Keep cached accessories and surface a clear error.
+
+# Data Flow
+1. Platform reads `email`, `password`, and polling config.
+2. `MelCloudAuth` performs OAuth PKCE login against the MELCloud Home auth stack.
+3. `MelCloudClient` sends bearer-token requests to the mobile BFF API.
+4. `GET /context` returns owned and guest buildings.
+5. ATA and ATW units are mapped into the plugin’s stable `AtaUnit` / `AtwUnit` shapes.
+6. Accessory handlers continue using the same high-level methods (`setAtaPower`, `setAtwMode`, etc.).
+7. Polling refreshes state and updates cached HomeKit accessories.
+
+# Configuration
 
 ## Base URLs
-
-- Production: `https://melcloudhome.com`
-- Auth (Cognito): `https://live-melcloudhome.auth.eu-west-1.amazoncognito.com`
+- API base: `https://mobile.bff.melcloudhome.com`
 - Auth base: `https://auth.melcloudhome.com`
 
-## Auth and session
+## OAuth constants
+- Client id: `homemobile`
+- Redirect URI: `melcloudhome://`
+- Scopes: `openid profile email offline_access IdentityServerApi`
 
-- Auth flow: browser-like OAuth via Cognito.
-- Start at `GET /bff/login?returnUrl=/dashboard` and follow redirects to Cognito login.
-- Extract CSRF token from Cognito login HTML (`<input name="_csrf" ...>`).
-- Submit credentials with `application/x-www-form-urlencoded` to the Cognito login URL.
-- Success is a redirect back to `https://melcloudhome.com/...` (dashboard).
-- Session is cookie-based, no access token required for API calls.
-- Session lifetime observed around 8 hours. A `401` indicates expired session.
-- `GET /api/user/context` can be used to validate session.
+## User agents
+- API/auth requests use a mobile-app user agent
+- Cognito credential submission uses an iPhone Safari-like user agent
 
-## Required headers
+## Existing Homebridge config
+The plugin still uses the same Homebridge config keys:
+- `email`
+- `password`
+- `pollingIntervalSeconds`
+- `enableFan`
+- `enableSwing`
+- `enableStandby`
+- `enableDhw`
 
-- For all API calls:
-  - `x-csrf: 1`
-  - `referer: https://melcloudhome.com/dashboard`
-  - `Accept: application/json`
-- Use a Chrome-like `User-Agent` to avoid bot detection.
-- Maintain a cookie jar; avoid unsafe cookie handling to preserve `__Secure-` cookies.
+# API Reference Notes
 
-## Primary discovery endpoint
+## Discovery
+- `GET /context`
+- Returns:
+  - `buildings[]`
+  - `guestBuildings[]`
+  - `airToAirUnits[]`
+  - `airToWaterUnits[]`
+- Device state is still exposed through `settings[]` name/value pairs.
 
-- `GET /api/user/context`
-- Returns all buildings and devices, current state, schedules, and capabilities.
-- Buildings arrays:
-  - Owned: `buildings[]`
-  - Guest/shared: `guestBuildings[]`
-- Device arrays:
-  - Air-to-Air (ATA): `buildings[].airToAirUnits[]`
-  - Air-to-Water (ATW): `buildings[].airToWaterUnits[]`
-- Device state in `settings[]` as name/value strings (requires parsing).
+## ATA control
+- `PUT /ataunit/{unit_id}`
+- Send a full payload with unchanged fields set to `null`.
 
-## Control endpoints
+Important fields:
+- `power`
+- `operationMode`
+- `setTemperature`
+- `setFanSpeed`
+- `vaneVerticalDirection`
+- `vaneHorizontalDirection`
+- `temperatureIncrementOverride`
+- `inStandbyMode`
 
-General:
-- Control endpoints require a complete payload with all fields present.
-- Unchanged fields should be `null`.
-- Responses are `200 OK` with empty body.
+## ATW control
+- `PUT /atwunit/{unit_id}`
+- Send a full payload with unchanged fields set to `null`.
 
-ATA (Air-to-Air):
-- `PUT /api/ataunit/{unit_id}`
-- Key fields:
-  - `power` (boolean)
-  - `operationMode` (string: `Heat`, `Cool`, `Automatic`, `Dry`, `Fan`)
-  - `setTemperature` (float, 0.5 or 1.0 increments depending on capability)
-  - `setFanSpeed` (string: `Auto`, `One`, `Two`, `Three`, `Four`, `Five`)
-  - `vaneVerticalDirection` (string: `Auto`, `Swing`, `One`-`Five`)
-  - `vaneHorizontalDirection` (string: `Auto`, `Swing`, `Left`, `LeftCentre`, `Centre`, `RightCentre`, `Right`)
-  - `temperatureIncrementOverride` (always `null` in observed traffic)
-  - `inStandbyMode` (boolean)
+Important fields:
+- `power`
+- `setTankWaterTemperature`
+- `forcedHotWaterMode`
+- `setTemperatureZone1`
+- `setTemperatureZone2`
+- `operationModeZone1`
+- `operationModeZone2`
+- `inStandbyMode`
+- `setHeatFlowTemperatureZone1`
+- `setCoolFlowTemperatureZone1`
+- `setHeatFlowTemperatureZone2`
+- `setCoolFlowTemperatureZone2`
 
-ATW (Air-to-Water):
-- `PUT /api/atwunit/{unit_id}`
-- Key fields:
-  - `power` (boolean)
-  - `setTemperatureZone1` (float, 10-30)
-  - `setTankWaterTemperature` (float, 40-60)
-  - `operationModeZone1` (string: `HeatRoomTemperature`, `HeatFlowTemperature`, `HeatCurve`)
-  - `forcedHotWaterMode` (boolean)
-  - Zone 2 fields exist but require `hasZone2=true`
-- `OperationMode` in settings is STATUS (Stop/HotWater/zone mode), not a control field.
+# Parsing Notes
+- Many values still arrive as strings, including booleans and numbers.
+- ATA `SetFanSpeed` and `VaneVerticalDirection` may need normalization.
+- Guest buildings must be merged into discovery.
+- Accessory UUID generation should continue using the MELCloud Home unit id to preserve HomeKit identity.
 
-## Device capabilities
-
-ATA capabilities:
-- Fan speed count, min/max temps by mode, half-degree support, swing/air direction, energy meter.
-- Use device capabilities to gate available HVAC modes and set min/max temperatures.
-
-ATW capabilities:
-- Energy flags: `hasEstimatedEnergyConsumption`, `hasEstimatedEnergyProduction`, `hasMeasuredEnergyConsumption`, `hasMeasuredEnergyProduction`.
-- `hasCoolingMode` may appear in settings or capabilities; cooling modes are `CoolRoomTemperature` and `CoolFlowTemperature`.
-- Temperature range from API can be unreliable; use safe defaults (Zone: 10-30, DHW: 40-60).
-
-## Energy endpoints
-
-- `GET /api/telemetry/energy/{unit_id}`
-
-ATA:
-- Query: `measure=cumulative_energy_consumed_since_last_upload`
-- Values are cumulative and appear to be Wh; convert to kWh for display.
-
-ATW:
-- Query: `measure=interval_energy_consumed` or `interval_energy_produced`
-- Values appear in kWh already; no conversion.
-- Create energy sensors only if capability flags indicate data is available.
-
-## Telemetry and reports
-
-ATA outdoor temperature:
-- `GET /api/report/trendsummary?unitId={id}&from=...&to=...`
-- Datasets include `OUTDOOR_TEMPERATURE` when supported.
-
-ATW telemetry:
-- `GET /api/telemetry/actual/{unit_id}?from=...&to=...&measure=flow_temperature` (and similar measures).
-- Response format is `measureData[]` with timestamped string values.
-
-## Parsing notes
-
-- Many values are returned as strings, including booleans and numbers.
-- ATA `SetFanSpeed` and `VaneVerticalDirection` in settings may be numeric strings.
-- ATA horizontal vane values use British spelling; map American spellings if encountered.
-
-## Polling and pacing
-
-- Use request pacing to avoid rate limiting (integration uses 0.5s minimum spacing).
-- Suggested polling intervals from the reference integration:
-  - Core state (`/api/user/context`): 60s
-  - Energy: 30m
-  - Outdoor temperature: 30m
-
-## Implementation cautions
-
-- Use only values observed from the official UI. Avoid speculative enums or ranges.
-- Treat ATW `OperationMode` as read-only status.
-- Support guest buildings by merging `guestBuildings` into discovery.
+# Warnings
+- The old `melcloudhome.com/api/...` browser-session flow should be treated as obsolete for this plugin.
+- OAuth/Cognito HTML parsing is brittle by nature; keep auth parsing isolated and defensive.
+- Avoid retrying blindly on `429` or `5xx` responses.
+- Keep cached accessories during transient API failures so HomeKit identities do not flap.

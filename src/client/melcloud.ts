@@ -1,6 +1,13 @@
 import type { Logger } from "homebridge";
 
 import { MelCloudAuth } from "./auth";
+import { API_BASE_URL, ATA_UNIT_PATH, ATW_UNIT_PATH, USER_CONTEXT_PATH } from "./constants";
+import {
+  MelCloudApiError,
+  MelCloudAuthenticationError,
+  MelCloudRateLimitError,
+  MelCloudServiceUnavailableError,
+} from "./errors";
 import type { HttpClient, HttpResponse } from "../utils/http";
 import type { AtaUnit, AtwUnit, MelCloudUnit } from "../types";
 import {
@@ -9,8 +16,6 @@ import {
   normalizeAtaFanSpeed,
   normalizeAtaVaneVertical,
 } from "../utils/mapping";
-
-const BASE_URL = "https://melcloudhome.com";
 
 type StoredCredentials = {
   email: string;
@@ -48,13 +53,25 @@ type AtwUpdatePayload = {
   setCoolFlowTemperatureZone2: number | null;
 };
 
+type ApiErrorBody = {
+  message?: unknown;
+};
+
+type ApiRequestOptions = {
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  path: string;
+  payload?: Record<string, unknown>;
+};
+
 const parseBool = (value: unknown): boolean => {
   if (typeof value === "boolean") {
     return value;
   }
+
   if (value === null || value === undefined) {
     return false;
   }
+
   return String(value).toLowerCase() === "true";
 };
 
@@ -62,10 +79,12 @@ const parseFloatValue = (value: unknown): number | null => {
   if (value === null || value === undefined || value === "") {
     return null;
   }
+
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
 };
 
+// Normalize the MELCloud Home settings array into a simple name/value lookup.
 const parseSettings = (settings: unknown): Record<string, string> => {
   if (!Array.isArray(settings)) {
     return {};
@@ -74,31 +93,51 @@ const parseSettings = (settings: unknown): Record<string, string> => {
   const parsed: Record<string, string> = {};
   for (const entry of settings) {
     if (
-      typeof entry === "object" &&
-      entry !== null &&
-      "name" in entry &&
-      "value" in entry
+      typeof entry !== "object" ||
+      entry === null ||
+      !("name" in entry) ||
+      !("value" in entry)
     ) {
-      const name = String((entry as { name: unknown }).name);
-      const value = (entry as { value: unknown }).value;
-      parsed[name] = value === null || value === undefined ? "" : String(value);
+      continue;
     }
+
+    const name = String((entry as { name: unknown }).name);
+    const value = (entry as { value: unknown }).value;
+    parsed[name] = value === null || value === undefined ? "" : String(value);
   }
 
   return parsed;
 };
 
-export class MelCloudSessionError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "MelCloudSessionError";
+// Parse JSON defensively so transport errors stay separate from API failures.
+const parseJson = <T>(response: HttpResponse, context: string): T => {
+  try {
+    return JSON.parse(response.text) as T;
+  } catch (error) {
+    throw new MelCloudApiError(
+      `${context} returned invalid JSON: ${String(error)}`,
+      response.status,
+    );
   }
-}
+};
+
+// Detect HTML login or document responses that should never count as API success.
+const isHtmlResponse = (response: HttpResponse): boolean => {
+  const contentType = response.headers["content-type"]?.toLowerCase() ?? "";
+  const body = response.text.trimStart();
+
+  if (contentType.includes("text/html")) {
+    return true;
+  }
+
+  return body.startsWith("<!DOCTYPE") || body.startsWith("<html");
+};
 
 export class MelCloudClient {
   private readonly log: Logger;
   private readonly http: HttpClient;
   private readonly auth: MelCloudAuth;
+
   private credentials?: StoredCredentials;
 
   constructor(log: Logger, http: HttpClient) {
@@ -110,22 +149,6 @@ export class MelCloudClient {
   async login(email: string, password: string): Promise<void> {
     this.credentials = { email, password };
     await this.auth.login(email, password);
-  }
-
-  private async getUserContext(): Promise<UserContext> {
-    return this.withSessionRecovery(async () => {
-      const response = await this.http.request({
-        method: "GET",
-        url: `${BASE_URL}/api/user/context`,
-        headers: {
-          Accept: "application/json",
-          "x-csrf": "1",
-          Referer: `${BASE_URL}/dashboard`,
-        },
-      });
-
-      return this.parseJsonResponse<UserContext>(response);
-    });
   }
 
   async setAtaPower(unitId: string, power: boolean): Promise<void> {
@@ -178,16 +201,16 @@ export class MelCloudClient {
 
   async fetchUnits(): Promise<MelCloudUnit[]> {
     const context = await this.getUserContext();
-    const units: MelCloudUnit[] = [];
-
-    const buildings = context.buildings ?? [];
+    const ownedBuildings = context.buildings ?? [];
     const guestBuildings = context.guestBuildings ?? [];
-    const allBuildings = [...buildings, ...guestBuildings];
+    const allBuildings = [...ownedBuildings, ...guestBuildings];
+    const units: MelCloudUnit[] = [];
 
     for (const building of allBuildings) {
       const airToAirUnits = Array.isArray(building.airToAirUnits)
         ? building.airToAirUnits
         : [];
+
       for (const unit of airToAirUnits) {
         units.push(this.mapAtaUnit(unit as Record<string, unknown>));
       }
@@ -195,6 +218,7 @@ export class MelCloudClient {
       const airToWaterUnits = Array.isArray(building.airToWaterUnits)
         ? building.airToWaterUnits
         : [];
+
       for (const unit of airToWaterUnits) {
         units.push(this.mapAtwUnit(unit as Record<string, unknown>));
       }
@@ -203,27 +227,46 @@ export class MelCloudClient {
     return units;
   }
 
+  private async getUserContext(): Promise<UserContext> {
+    const response = await this.requestWithAuthRetry({
+      method: "GET",
+      path: USER_CONTEXT_PATH,
+    });
+
+    return parseJson<UserContext>(response, "MELCloud Home context");
+  }
+
+  // Map the mobile BFF ATA response into the plugin's stable accessory shape.
   private mapAtaUnit(unit: Record<string, unknown>): AtaUnit {
     const settings = parseSettings(unit.settings);
     const rawCapabilities =
       typeof unit.capabilities === "object" && unit.capabilities !== null
         ? (unit.capabilities as Record<string, unknown>)
         : {};
+
     const mergedCapabilities = {
       ...ATA_DEFAULT_CAPABILITIES,
-      minTempHeat: parseFloatValue(rawCapabilities.minTempHeat) ??
+      minTempHeat:
+        parseFloatValue(rawCapabilities.minTempHeat) ??
         ATA_DEFAULT_CAPABILITIES.minTempHeat,
-      maxTempHeat: parseFloatValue(rawCapabilities.maxTempHeat) ??
+      maxTempHeat:
+        parseFloatValue(rawCapabilities.maxTempHeat) ??
         ATA_DEFAULT_CAPABILITIES.maxTempHeat,
-      minTempCoolDry: parseFloatValue(rawCapabilities.minTempCoolDry) ??
+      minTempCoolDry:
+        parseFloatValue(rawCapabilities.minTempCoolDry) ??
         ATA_DEFAULT_CAPABILITIES.minTempCoolDry,
-      maxTempCoolDry: parseFloatValue(rawCapabilities.maxTempCoolDry) ??
+      maxTempCoolDry:
+        parseFloatValue(rawCapabilities.maxTempCoolDry) ??
         ATA_DEFAULT_CAPABILITIES.maxTempCoolDry,
-      minTempAutomatic: parseFloatValue(rawCapabilities.minTempAutomatic) ??
+      minTempAutomatic:
+        parseFloatValue(rawCapabilities.minTempAutomatic) ??
         ATA_DEFAULT_CAPABILITIES.minTempAutomatic,
-      maxTempAutomatic: parseFloatValue(rawCapabilities.maxTempAutomatic) ??
+      maxTempAutomatic:
+        parseFloatValue(rawCapabilities.maxTempAutomatic) ??
         ATA_DEFAULT_CAPABILITIES.maxTempAutomatic,
-      hasHalfDegreeIncrements: parseBool(rawCapabilities.hasHalfDegreeIncrements),
+      hasHalfDegreeIncrements: parseBool(
+        rawCapabilities.hasHalfDegreeIncrements,
+      ),
       hasAutomaticFanSpeed: parseBool(rawCapabilities.hasAutomaticFanSpeed),
       numberOfFanSpeeds: Number(rawCapabilities.numberOfFanSpeeds ?? 5),
       hasSwing: parseBool(rawCapabilities.hasSwing),
@@ -236,7 +279,8 @@ export class MelCloudClient {
 
     return {
       id: String(unit.id),
-      name: typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATA",
+      name:
+        typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATA",
       type: "ata",
       power: parseBool(settings.Power),
       operationMode: settings.OperationMode ?? "Heat",
@@ -251,17 +295,20 @@ export class MelCloudClient {
     };
   }
 
+  // Map the mobile BFF ATW response into the plugin's stable accessory shape.
   private mapAtwUnit(unit: Record<string, unknown>): AtwUnit {
     const settings = parseSettings(unit.settings);
     const rawCapabilities =
       typeof unit.capabilities === "object" && unit.capabilities !== null
         ? (unit.capabilities as Record<string, unknown>)
         : {};
+
     const hasCoolingFromSettings = parseBool(settings.HasCoolingMode);
     const mergedCapabilities = {
       ...ATW_DEFAULT_CAPABILITIES,
       hasHotWater: parseBool(rawCapabilities.hasHotWater),
-      hasCoolingMode: hasCoolingFromSettings || parseBool(rawCapabilities.hasCoolingMode),
+      hasCoolingMode:
+        hasCoolingFromSettings || parseBool(rawCapabilities.hasCoolingMode),
       hasHalfDegrees: parseBool(rawCapabilities.hasHalfDegrees),
       hasZone2: parseBool(rawCapabilities.hasZone2),
       hasStandby: parseBool(rawCapabilities.hasStandby),
@@ -269,7 +316,8 @@ export class MelCloudClient {
 
     return {
       id: String(unit.id),
-      name: typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATW",
+      name:
+        typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATW",
       type: "atw",
       power: parseBool(settings.Power),
       operationModeZone1: settings.OperationModeZone1 ?? "HeatRoomTemperature",
@@ -299,7 +347,12 @@ export class MelCloudClient {
       temperatureIncrementOverride: null,
       ...updates,
     };
-    await this.apiRequest("PUT", `/api/ataunit/${unitId}`, payload);
+
+    await this.requestWithAuthRetry({
+      method: "PUT",
+      path: `${ATA_UNIT_PATH}/${unitId}`,
+      payload,
+    });
   }
 
   private async updateAtw(
@@ -321,96 +374,135 @@ export class MelCloudClient {
       setCoolFlowTemperatureZone2: null,
       ...updates,
     };
-    await this.apiRequest("PUT", `/api/atwunit/${unitId}`, payload);
-  }
 
-  private async apiRequest(
-    method: "GET" | "POST" | "PUT" | "DELETE",
-    path: string,
-    payload?: Record<string, unknown>,
-  ): Promise<unknown> {
-    return this.withSessionRecovery(async () => {
-      const response = await this.http.request({
-        method,
-        url: `${BASE_URL}${path}`,
-        headers: {
-          Accept: "application/json",
-          "x-csrf": "1",
-          Referer: `${BASE_URL}/dashboard`,
-          ...(payload ? { "Content-Type": "application/json" } : {}),
-        },
-        body: payload ? JSON.stringify(payload) : undefined,
-      });
-
-      this.assertApiResponse(response);
-
-      if (!response.text) {
-        return null;
-      }
-
-      try {
-        return JSON.parse(response.text) as unknown;
-      } catch {
-        return response.text;
-      }
+    await this.requestWithAuthRetry({
+      method: "PUT",
+      path: `${ATW_UNIT_PATH}/${unitId}`,
+      payload,
     });
   }
 
-  private async withSessionRecovery<T>(run: () => Promise<T>): Promise<T> {
+  private async requestWithAuthRetry(options: {
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    path: string;
+    payload?: Record<string, unknown>;
+  }): Promise<HttpResponse> {
     try {
-      return await run();
+      return await this.apiRequest(options);
     } catch (error) {
-      if (!(error instanceof MelCloudSessionError)) {
+      if (!(error instanceof MelCloudAuthenticationError)) {
         throw error;
       }
 
-      this.log.warn("Session expired; re-authenticating.");
+      await this.recoverAuthentication(error);
+      return this.apiRequest(options);
+    }
+  }
+
+  /**
+   * Run a mobile BFF request with the current bearer token.
+   */
+  private async apiRequest(options: ApiRequestOptions): Promise<HttpResponse> {
+    if (this.auth.isTokenExpired()) {
+      await this.refreshOrRelogin();
+    }
+
+    const response = await this.http.request({
+      method: options.method,
+      url: `${API_BASE_URL}${options.path}`,
+      headers: {
+        Accept: "application/json",
+        Authorization: this.auth.authorizationHeader,
+        ...(options.payload ? { "Content-Type": "application/json" } : {}),
+      },
+      body: options.payload ? JSON.stringify(options.payload) : undefined,
+    });
+
+    this.assertApiResponse(response);
+    return response;
+  }
+
+  private async recoverAuthentication(
+    error: MelCloudAuthenticationError,
+  ): Promise<void> {
+    this.log.warn("MELCloud Home session expired; recovering authentication.");
+
+    try {
+      await this.refreshOrRelogin();
+    } catch (refreshError) {
+      throw refreshError instanceof Error ? refreshError : error;
+    }
+  }
+
+  private async refreshOrRelogin(): Promise<void> {
+    try {
+      await this.auth.refreshAccessToken();
+      return;
+    } catch (error) {
+      if (error instanceof MelCloudRateLimitError) {
+        throw error;
+      }
+
+      if (
+        error instanceof MelCloudApiError &&
+        error.statusCode === 429
+      ) {
+        throw new MelCloudRateLimitError();
+      }
+
+      if (error instanceof MelCloudServiceUnavailableError) {
+        throw error;
+      }
+
       await this.reauthenticate();
-      return run();
     }
   }
 
   private async reauthenticate(): Promise<void> {
     if (!this.credentials) {
-      throw new Error("MELCloud session recovery requires stored credentials.");
+      throw new MelCloudAuthenticationError(
+        "MELCloud Home session recovery requires stored credentials.",
+      );
     }
 
     await this.auth.login(this.credentials.email, this.credentials.password);
   }
 
-  private parseJsonResponse<T>(response: HttpResponse): T {
-    this.assertApiResponse(response);
-
-    try {
-      return JSON.parse(response.text) as T;
-    } catch (error) {
-      throw new Error(`Invalid MELCloud JSON response: ${String(error)}`);
-    }
-  }
-
   private assertApiResponse(response: HttpResponse): void {
-    if (response.status === 401) {
-      throw new MelCloudSessionError("Unauthorized");
+    if (response.status === 401 || response.status === 403) {
+      throw new MelCloudAuthenticationError(
+        `MELCloud Home authentication failed (HTTP ${response.status}).`,
+      );
+    }
+
+    if (response.status === 429) {
+      throw new MelCloudRateLimitError();
+    }
+
+    if (response.status >= 500) {
+      throw new MelCloudServiceUnavailableError(response.status);
+    }
+
+    if (isHtmlResponse(response)) {
+      throw new MelCloudAuthenticationError(
+        "MELCloud Home returned HTML instead of API data.",
+      );
     }
 
     if (response.status >= 400) {
-      throw new Error(`API error ${response.status}`);
+      let message = `MELCloud Home API request failed (HTTP ${response.status}).`;
+      if (response.text) {
+        try {
+          const errorBody = JSON.parse(response.text) as ApiErrorBody;
+          if (typeof errorBody.message === "string" && errorBody.message.length > 0) {
+            message = errorBody.message;
+          }
+        } catch {
+          // Keep the generic message when the error body is not JSON.
+        }
+      }
+
+      throw new MelCloudApiError(message, response.status);
     }
-
-    if (this.isHtmlResponse(response)) {
-      throw new MelCloudSessionError("MELCloud returned HTML instead of API data.");
-    }
-  }
-
-  // Detect the login page or other document responses that should never count as API success.
-  private isHtmlResponse(response: HttpResponse): boolean {
-    const contentType = response.headers["content-type"]?.toLowerCase() ?? "";
-    const body = response.text.trimStart();
-
-    if (contentType.includes("text/html")) {
-      return true;
-    }
-
-    return body.startsWith("<!DOCTYPE") || body.startsWith("<html");
   }
 }

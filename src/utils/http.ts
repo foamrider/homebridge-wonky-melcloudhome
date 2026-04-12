@@ -151,7 +151,13 @@ export class HttpClient {
       });
 
       if (response.status >= 300 && response.status < 400 && response.headers.location) {
-        currentUrl = new URL(response.headers.location, currentUrl).toString();
+        const nextUrl = new URL(response.headers.location, currentUrl);
+        if (!this.isFollowableRedirect(nextUrl.protocol)) {
+          response.resolvedUrl = currentUrl;
+          return response;
+        }
+
+        currentUrl = nextUrl.toString();
         currentMethod = "GET";
         continue;
       }
@@ -161,6 +167,10 @@ export class HttpClient {
     }
 
     throw new Error(`Too many redirects (max ${maxRedirects}).`);
+  }
+
+  private isFollowableRedirect(protocol: string): boolean {
+    return protocol === "http:" || protocol === "https:";
   }
 
   private buildCookieHeader(): string {

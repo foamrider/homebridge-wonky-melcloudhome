@@ -10,13 +10,16 @@ import { PLATFORM_NAME, PLUGIN_NAME } from "./settings";
 import { parseConfig } from "./config";
 import type { MelCloudHomeConfig, MelCloudUnit } from "./types";
 import { MelCloudClient } from "./client/melcloud";
+import {
+  MelCloudAuthenticationError,
+  MelCloudRateLimitError,
+  MelCloudServiceUnavailableError,
+} from "./client/errors";
 import { RequestPacer } from "./utils/pacer";
 import { HttpClient } from "./utils/http";
 import { AtaAccessory } from "./accessories/ata";
 import { AtwAccessory } from "./accessories/atw";
-
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36";
+import { MOBILE_APP_USER_AGENT } from "./client/constants";
 
 export class MelCloudHomePlatform implements DynamicPlatformPlugin {
   private accessories: PlatformAccessory[] = [];
@@ -37,7 +40,7 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
 
     this.configData = parseConfig(this.log, this.config);
     const pacer = new RequestPacer(500);
-    const http = new HttpClient(pacer, DEFAULT_USER_AGENT);
+    const http = new HttpClient(pacer, MOBILE_APP_USER_AGENT);
     this.client = new MelCloudClient(this.log, http);
 
     this.log.info(
@@ -91,15 +94,18 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
       this.log.debug("Discovered %s MELCloud units.", units.length);
       this.applyAccessoryChanges(units);
     } catch (error) {
-      if (error instanceof Error && error.message === "Unauthorized") {
-        this.log.warn("Session expired; re-authenticating.");
-        try {
-          await this.client.login(this.configData.email, this.configData.password);
-          const units = await this.client.fetchUnits();
-          this.applyAccessoryChanges(units);
-        } catch (reAuthError) {
-          this.log.error("Re-authentication failed: %s", reAuthError);
-        }
+      if (error instanceof MelCloudAuthenticationError) {
+        this.log.error("MELCloud Home authentication failed: %s", error.message);
+        return;
+      }
+
+      if (error instanceof MelCloudRateLimitError) {
+        this.log.warn("MELCloud Home rate limit exceeded; keeping cached accessories.");
+        return;
+      }
+
+      if (error instanceof MelCloudServiceUnavailableError) {
+        this.log.error("MELCloud Home service unavailable: %s", error.message);
         return;
       }
 
