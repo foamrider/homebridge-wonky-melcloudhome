@@ -78,7 +78,7 @@ The plugin still uses the same Homebridge config keys:
 - Device state is still exposed through `settings[]` name/value pairs.
 
 ## ATA control
-- `PUT /ataunit/{unit_id}`
+- `PUT /monitor/ataunit/{unit_id}`
 - Send a full payload with unchanged fields set to `null`.
 
 Important fields:
@@ -92,7 +92,7 @@ Important fields:
 - `inStandbyMode`
 
 ## ATW control
-- `PUT /atwunit/{unit_id}`
+- `PUT /monitor/atwunit/{unit_id}`
 - Send a full payload with unchanged fields set to `null`.
 
 Important fields:

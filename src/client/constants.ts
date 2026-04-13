@@ -14,5 +14,5 @@ export const COGNITO_LOGIN_USER_AGENT =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22F76";
 
 export const USER_CONTEXT_PATH = "/context";
-export const ATA_UNIT_PATH = "/ataunit";
-export const ATW_UNIT_PATH = "/atwunit";
+export const ATA_UNIT_PATH = "/monitor/ataunit";
+export const ATW_UNIT_PATH = "/monitor/atwunit";
