@@ -391,6 +391,12 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
   private clearNoResponse(accessory: PlatformAccessory): void {
     for (const characteristic of this.unitCharacteristics(accessory)) {
       characteristic.removeOnGet().removeOnSet();
+      // A failed read stores its status on the characteristic, and one without a handler keeps
+      // answering with that status. Setting the cached value again clears it and keeps the value,
+      // such as a name the user gave the service.
+      if (characteristic.value !== null) {
+        characteristic.updateValue(characteristic.value);
+      }
     }
   }
 

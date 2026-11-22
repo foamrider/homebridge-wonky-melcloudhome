@@ -261,6 +261,38 @@ describe("cached accessories before data (C2)", () => {
     assert.deepEqual(harness.calls.registered, []);
   });
 
+  test("a name read during No Response is readable again after recovery, with its saved value", async () => {
+    const unit = ataUnit("a", { capabilities: ataCapabilities({ hasStandby: true }) });
+    const harness = setup({
+      realHandlers: true,
+      config: { enableStandby: true },
+      cached: (api) => {
+        const accessory = cachedHeaterCooler(api, unit);
+        const standby = accessory.addService(api.hap.Service.Switch, "Standby", "standby");
+        standby.addOptionalCharacteristic(api.hap.Characteristic.ConfiguredName);
+        standby.setCharacteristic(api.hap.Characteristic.ConfiguredName, "Night Mode");
+        return [accessory];
+      },
+    });
+    const { Characteristic, HAPStatus, Service } = harness.api.hap;
+    const configuredName = harness.cached[0]
+      ?.getServiceById(Service.Switch, "standby")
+      ?.getCharacteristic(Characteristic.ConfiguredName);
+    assert.ok(configuredName);
+
+    harness.session.loginOutcomes.push(new MelCloudNetworkError("offline"));
+    await harness.launch();
+    assert.equal(
+      await hapStatusOf(readCharacteristic(configuredName)),
+      HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+    );
+
+    harness.session.units = [unit];
+    await advance(30 * SECOND);
+
+    assert.equal(await readCharacteristic(configuredName), "Night Mode");
+  });
+
   test("a cached accessory whose unit is missing keeps answering No Response", async () => {
     const harness = setup({
       cached: (api) => [cachedHeaterCooler(api, ataUnit("gone"))],
