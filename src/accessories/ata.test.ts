@@ -532,21 +532,37 @@ describe("ATA writes that overlap a slow request", () => {
     );
   });
 
-  test("an action that waits too long behind a slow one fails and is never sent", async (t) => {
-    t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
-    const { heaterCooler, C, api, client, calls } = setup(ataUnit({ operationMode: "Heat" }));
-    const release = client.hold();
-    const target = heaterCooler.getCharacteristic(C.TargetHeaterCoolerState);
+  test(
+    "an action stuck behind a slow one fails at its deadline, and a later action gets its own",
+    { timeout: 5_000 },
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+      const { heaterCooler, C, api, client, calls } = setup(ataUnit({ operationMode: "Heat" }));
+      const release = client.hold();
+      const target = heaterCooler.getCharacteristic(C.TargetHeaterCoolerState);
 
-    const cool = writeCharacteristic(target, C.TargetHeaterCoolerState.COOL);
-    await settle();
-    const heat = hapStatusOf(writeCharacteristic(target, C.TargetHeaterCoolerState.HEAT));
-    await settle();
-    t.mock.timers.tick(MAX_PLAN_DELAY_MS + 1);
-    release();
+      const cool = writeCharacteristic(target, C.TargetHeaterCoolerState.COOL);
+      await settle();
+      const stuck = hapStatusOf(writeCharacteristic(target, C.TargetHeaterCoolerState.HEAT));
+      await settle();
+      t.mock.timers.tick(MAX_PLAN_DELAY_MS + 1);
+      assert.equal(
+        await stuck,
+        api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+        "fails at its deadline, while the first write is still being sent",
+      );
 
-    await cool;
-    assert.equal(await heat, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"]]);
-  });
+      const fresh = writeCharacteristic(target, C.TargetHeaterCoolerState.HEAT);
+      await settle();
+      t.mock.timers.tick(200);
+      release();
+      await cool;
+      await fresh;
+
+      assert.deepEqual(calls(), [
+        ["setAtaMode", "ata-1", "Cool"],
+        ["setAtaMode", "ata-1", "Heat"],
+      ]);
+    },
+  );
 });

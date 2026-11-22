@@ -226,9 +226,10 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   //
   // Batches are planned one at a time, against the state the previous batch left, so an action
   // made during a slow request is not mistaken for "no change". While a batch waits, later changes
-  // still join it. A batch not planned within MAX_PLAN_DELAY_MS of its first change fails: with the
-  // client's 8 s queue deadline, nothing is then sent after HAP's 10 s write timeout has already
-  // reported the write to HomeKit as failed.
+  // still join it. A batch still unplanned MAX_PLAN_DELAY_MS after its first change fails at that
+  // moment and leaves the queue position to a new batch, so a later action gets its own budget.
+  // With the client's 8 s queue deadline, nothing is sent after HAP's 10 s write timeout has
+  // already reported the write to HomeKit as failed.
   private queueWrite(change: TChange, quietMs: number): Promise<void> {
     const pending = this.pendingWrite;
     if (pending) {
@@ -241,41 +242,67 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
     const firstChangeAt = Date.now();
     const previous = this.lastWrite;
+    let resolveDone = (): void => undefined;
+    let rejectDone = (error: unknown): void => void error;
+    const done = new Promise<void>((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
     let release = (): void => undefined;
-    let immediate: NodeJS.Immediate | undefined;
-    let timeout: NodeJS.Timeout | undefined;
     const ready = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let immediate: NodeJS.Immediate | undefined;
+    let quietTimer: NodeJS.Timeout | undefined;
+    let expired = false;
+
     const next: PendingWrite<TChange> = {
       change: { ...change },
-      done: ready
-        .then(() => previous)
-        .then(() => {
-          if (this.pendingWrite === next) {
-            this.pendingWrite = undefined;
-          }
-          if (Date.now() - firstChangeAt > MAX_PLAN_DELAY_MS) {
-            this.log.warn("A HomeKit change to %s was not sent: an earlier change took too long.", this.unit.name);
-            throw this.communicationFailure();
-          }
-          return this.sendWrite(next.change);
-        }),
+      done,
       sendAfterQuiet: (ms) => {
         clearImmediate(immediate);
-        clearTimeout(timeout);
+        clearTimeout(quietTimer);
         const latest = firstChangeAt + MAX_QUIET_MS - Date.now();
-        timeout = setTimeout(release, Math.max(0, Math.min(ms, latest)));
+        quietTimer = setTimeout(release, Math.max(0, Math.min(ms, latest)));
       },
     };
-    this.lastWrite = next.done.catch(() => undefined);
+
+    const expiry = setTimeout(() => {
+      expired = true;
+      if (this.pendingWrite === next) {
+        this.pendingWrite = undefined;
+      }
+      this.log.warn("A HomeKit change to %s was not sent: an earlier change took too long.", this.unit.name);
+      rejectDone(this.communicationFailure());
+    }, MAX_PLAN_DELAY_MS);
+
+    // Resolves when this batch no longer holds up the next one, and never rejects: an expired
+    // batch sends nothing, so the next batch still waits for the one before it.
+    this.lastWrite = ready
+      .then(() => previous)
+      .then(async () => {
+        clearTimeout(expiry);
+        if (this.pendingWrite === next) {
+          this.pendingWrite = undefined;
+        }
+        if (expired) {
+          return;
+        }
+        try {
+          await this.sendWrite(next.change);
+          resolveDone();
+        } catch (error) {
+          rejectDone(error);
+        }
+      });
+
     this.pendingWrite = next;
     if (quietMs > 0) {
       next.sendAfterQuiet(quietMs);
     } else {
       immediate = setImmediate(release);
     }
-    return next.done;
+    return done;
   }
 
   private async sendWrite(change: TChange): Promise<void> {
