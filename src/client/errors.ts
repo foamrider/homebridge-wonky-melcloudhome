@@ -63,3 +63,11 @@ export class MelCloudTimeoutError extends MelCloudError {
     this.name = "MelCloudTimeoutError";
   }
 }
+
+/** The refresh token is missing, or /connect/token rejected it (HTTP 400 or 401): a full login is needed. */
+export class MelCloudTokenRejectedError extends MelCloudAuthenticationError {
+  constructor(message = "The MELCloud Home refresh token was rejected.", options?: ErrorOptions) {
+    super(message, options);
+    this.name = "MelCloudTokenRejectedError";
+  }
+}
