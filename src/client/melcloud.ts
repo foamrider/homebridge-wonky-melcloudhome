@@ -238,8 +238,16 @@ export class MelCloudClient implements UnitControl, MelCloudSession {
     return units;
   }
 
+  // The push listener retries on its own short schedule, so this never refreshes the token or
+  // logs in: polling renews the token under the platform's backoff, and the push connects after it.
   async getWebSocketHash(): Promise<string> {
-    const accessToken = await this.auth.getAccessToken();
+    const accessToken = this.auth.currentAccessToken();
+    if (!accessToken) {
+      throw new MelCloudAuthenticationError(
+        "No valid MELCloud Home access token for the push connection yet.",
+      );
+    }
+
     const response = await this.http.request({
       method: "GET",
       url: WS_HASH_URL,

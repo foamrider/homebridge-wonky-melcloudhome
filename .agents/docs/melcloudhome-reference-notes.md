@@ -32,7 +32,7 @@ Homebridge start
 - `/context` is polled every `pollingIntervalSeconds`, one poll at a time. A write or a push frame requests a refresh 2 s later; requests wait for an active backoff. Failed polls back off like the login.
 - After 2 consecutive failed polls, every accessory answers "No Response" until the next successful poll.
 - A unit missing from a successful, non-empty poll keeps its accessory, answers "No Response", and gets `missingSince` in the accessory context. After 7 days of absence the accessory is removed. An empty unit list changes nothing.
-- The push listener starts after the first login, gets a fresh hash for every connection, reconnects after 5 s doubling to 300 s (+/-20 %), resets that delay after a session of at least 60 s, and replaces a session older than 135 min (presumed dead, since the server ends sessions at about 2 h).
+- The push listener starts after the first login, gets a fresh hash for every connection (the hash request uses only a still-valid token and never refreshes or logs in, so push retries cause no sign-in traffic), reconnects after 5 s doubling to 300 s (+/-20 %), resets that delay after a session of at least 60 s, and replaces a session older than 135 min (presumed dead, since the server ends sessions at about 2 h).
 
 ## Configuration (`src/config.ts`, `config.schema.json`)
 - `email` and `password` are required. Without them the plugin logs one error and stays inactive; it never throws, because a throw in the platform constructor stops the whole bridge.

@@ -407,13 +407,26 @@ describe("getWebSocketHash", () => {
     assert.equal(server.requestsTo(HASH)[0]?.headers.get("authorization"), "Bearer access-1");
   });
 
-  test("refreshes an expired token first", async () => {
+  test("with an expired token it fails without refreshing, logging in, or calling the hash URL", async () => {
     const server = new FakeMelCloud();
     server.expiresIn = 30;
     const { client } = await signedIn(server);
+    const requestsBefore = server.requests.length;
+
+    await assert.rejects(client.getWebSocketHash(), MelCloudAuthenticationError);
+    assert.equal(server.requests.length, requestsBefore, "no request at all");
+  });
+
+  test("after a poll renews the token, the hash request succeeds", async () => {
+    const server = new FakeMelCloud();
+    server.expiresIn = 30;
+    const { client } = await signedIn(server);
+    await assert.rejects(client.getWebSocketHash(), MelCloudAuthenticationError);
+
+    server.expiresIn = 3600;
+    await client.fetchUnits();
 
     assert.equal(await client.getWebSocketHash(), "ws-hash");
-    assert.equal(server.tokenRequests("refresh_token").length, 1);
     assert.equal(server.requestsTo(HASH)[0]?.headers.get("authorization"), "Bearer access-2");
   });
 

@@ -173,6 +173,11 @@ export class MelCloudAuth {
     return this.accessToken;
   }
 
+  /** The access token while it is valid, without refreshing it or logging in; otherwise null. */
+  currentAccessToken(): string | null {
+    return this.accessToken && !this.isTokenExpired() ? this.accessToken : null;
+  }
+
   /** Recovers after the API rejected `rejectedToken`; does nothing when it was already replaced. */
   async handleRejectedToken(rejectedToken: string): Promise<void> {
     if (!this.operation && this.accessToken !== rejectedToken && !this.isTokenExpired()) {
