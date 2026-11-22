@@ -27,6 +27,8 @@ Homebridge platform plugin for Mitsubishi Electric MELCloud Home devices. This r
 
 - Put tests next to the code as `src/**/*.test.ts`, using `node:test` and `node:assert/strict`.
 - Use the harness in `src/testing/`: `createTestHomebridge()` gives the real Homebridge API and HAP, `createTestLog()` records log lines, and `writeCharacteristic`, `readCharacteristic`, and `hapStatusOf` drive HomeKit handlers.
+- Use `FakeMelCloud` and `createTestClient()` (`src/testing/fake-melcloud.ts`) for an in-memory MELCloud Home with the login flow, single-use refresh tokens, `/context`, and control writes. `src/testing/units.ts` builds units, capabilities, and an accessory harness.
+- Extend `src/end-to-end.test.ts` for behavior that crosses the client, platform, and accessories.
 - Never call the real MELCloud Home API from tests. Use fakes and `node:test` mock timers instead of sleeping.
 
 ## Dependencies and Compatibility

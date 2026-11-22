@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+
+import type { PlatformAccessory, PlatformConfig, Service } from "homebridge";
+
+import { MelCloudHomePlatform } from "./platform";
+import { textResponse } from "./testing/fake-fetch";
+import { createTestClient, FAKE_EMAIL, FAKE_PASSWORD, FakeMelCloud } from "./testing/fake-melcloud";
+import { hapStatusOf, readCharacteristic, writeCharacteristic } from "./testing/hap";
+import { createTestHomebridge } from "./testing/homebridge";
+import { createTestLog } from "./testing/logging";
+
+// The real client, platform, and accessories, with only the network replaced by an in-memory
+// MELCloud Home and time controlled by mock timers.
+
+const setting = (name: string, value: string) => ({ name, value });
+
+const context = () => ({
+  buildings: [
+    {
+      id: "building-1",
+      name: "Home",
+      airToAirUnits: [
+        {
+          id: "ata-1",
+          givenDisplayName: "Living Room",
+          settings: [
+            setting("Power", "False"),
+            setting("OperationMode", "Cool"),
+            setting("SetTemperature", "24"),
+            setting("RoomTemperature", "22"),
+            setting("SetFanSpeed", "Auto"),
+            setting("VaneVerticalDirection", "Auto"),
+            setting("InStandbyMode", "False"),
+          ],
+          capabilities: { hasHalfDegreeIncrements: true, numberOfFanSpeeds: 5 },
+        },
+      ],
+      airToWaterUnits: [
+        {
+          id: "atw-1",
+          givenDisplayName: "Heat Pump",
+          settings: [
+            setting("Power", "True"),
+            setting("OperationMode", "Stop"),
+            setting("OperationModeZone1", "HeatCurve"),
+            setting("SetTemperatureZone1", "21"),
+            setting("RoomTemperatureZone1", "20.5"),
+            setting("SetTankWaterTemperature", "48"),
+            setting("TankWaterTemperature", "46"),
+            setting("ForcedHotWaterMode", "False"),
+            setting("InStandbyMode", "False"),
+          ],
+          capabilities: { hasHotWater: true, hasHalfDegrees: false },
+        },
+      ],
+    },
+  ],
+  guestBuildings: [],
+});
+
+/** Lets promise chains and setImmediate callbacks run; setImmediate is not mocked. */
+const flush = async (): Promise<void> => {
+  for (let turn = 0; turn < 20; turn += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+};
+
+const required = <T>(value: T | undefined, what: string): T => {
+  assert.ok(value, `${what} exists`);
+  return value;
+};
+
+const startPlatform = async (t: TestContext) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.UTC(2026, 10, 22, 12) });
+  const server = new FakeMelCloud();
+  server.context = context();
+  const { client } = createTestClient(server);
+  const { api, calls } = createTestHomebridge();
+  const { log, entries } = createTestLog();
+  const config: PlatformConfig = {
+    platform: "MelCloudHome",
+    email: FAKE_EMAIL,
+    password: FAKE_PASSWORD,
+  };
+
+  const platform = new MelCloudHomePlatform(log, config, api, {
+    createClient: () => client,
+    createPushListener: () => ({ start: () => undefined, stop: () => undefined }),
+    random: () => 0.5,
+  });
+  t.after(() => api.signalShutdown());
+
+  api.signalFinished();
+  await flush();
+
+  const accessory = (unitId: string): PlatformAccessory =>
+    required(
+      calls.registered.find((candidate) => candidate.context.unitId === unitId),
+      `accessory ${unitId}`,
+    );
+
+  return { platform, server, api, accessory, entries };
+};
+
+/** Runs HomeKit writes to completion: the accessory batches them, then the client merges them. */
+const completeWrites = async (t: TestContext, writes: Array<Promise<void>>): Promise<void> => {
+  await flush();
+  t.mock.timers.tick(1);
+  await flush();
+  await Promise.all(writes);
+};
+
+const service = (accessory: PlatformAccessory, found: Service | undefined): Service =>
+  required(found, `a service on ${accessory.displayName}`);
+
+test("a HomeKit scene that turns an AC on sends one request with power, mode, and setpoint", async (t) => {
+  const { server, api, accessory, entries } = await startPlatform(t);
+  const { Characteristic: C, Service: S } = api.hap;
+  const ata = accessory("ata-1");
+  const heaterCooler = service(ata, ata.getService(S.HeaterCooler));
+
+  await completeWrites(t, [
+    writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.ACTIVE),
+    writeCharacteristic(
+      heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+      C.TargetHeaterCoolerState.HEAT,
+    ),
+    writeCharacteristic(heaterCooler.getCharacteristic(C.HeatingThresholdTemperature), 21.3),
+  ]);
+
+  const puts = server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/ataunit/ata-1");
+  assert.equal(puts.length, 1, "one request for one HomeKit write");
+  const body: unknown = JSON.parse(required(puts[0], "the PUT").body);
+  assert.deepEqual(body, {
+    power: true,
+    operationMode: "Heat",
+    setFanSpeed: null,
+    vaneHorizontalDirection: null,
+    vaneVerticalDirection: null,
+    setTemperature: 21.5,
+    temperatureIncrementOverride: null,
+    inStandbyMode: null,
+  });
+  assert.equal(heaterCooler.getCharacteristic(C.HeatingThresholdTemperature).value, 21.5);
+  assert.ok(
+    entries.every((entry) => !entry.message.includes(FAKE_PASSWORD)),
+    "the password never reaches the log",
+  );
+});
+
+test("the hot water thermostat sets a 50 °C tank target", async (t) => {
+  const { server, api, accessory } = await startPlatform(t);
+  const { Characteristic: C, Service: S } = api.hap;
+  const atw = accessory("atw-1");
+  const target = service(atw, atw.getServiceById(S.Thermostat, "dhw")).getCharacteristic(
+    C.TargetTemperature,
+  );
+  assert.equal(target.value, 48);
+
+  await completeWrites(t, [writeCharacteristic(target, 50)]);
+
+  const puts = server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/atwunit/atw-1");
+  assert.equal(puts.length, 1);
+  const body: unknown = JSON.parse(required(puts[0], "the PUT").body);
+  assert.deepEqual(body, {
+    power: null,
+    setTankWaterTemperature: 50,
+    forcedHotWaterMode: null,
+    setTemperatureZone1: null,
+    setTemperatureZone2: null,
+    operationModeZone1: null,
+    operationModeZone2: null,
+    inStandbyMode: null,
+    setHeatFlowTemperatureZone1: null,
+    setCoolFlowTemperatureZone1: null,
+    setHeatFlowTemperatureZone2: null,
+    setCoolFlowTemperatureZone2: null,
+  });
+  assert.equal(target.value, 50);
+});
+
+test("choosing Heat on a weather-curve zone keeps the curve and sends nothing", async (t) => {
+  const { server, api, accessory } = await startPlatform(t);
+  const { Characteristic: C, Service: S } = api.hap;
+  const atw = accessory("atw-1");
+  const heaterCooler = service(atw, atw.getService(S.HeaterCooler));
+
+  await completeWrites(t, [
+    writeCharacteristic(
+      heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+      C.TargetHeaterCoolerState.HEAT,
+    ),
+  ]);
+
+  assert.deepEqual(server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/atwunit/atw-1"), []);
+});
+
+test("during an outage the accessories answer No Response, and they recover", async (t) => {
+  const { server, api, accessory } = await startPlatform(t);
+  const { Characteristic: C, Service: S, HAPStatus } = api.hap;
+  const ata = accessory("ata-1");
+  const active = service(ata, ata.getService(S.HeaterCooler)).getCharacteristic(C.Active);
+  assert.equal(await readCharacteristic(active), C.Active.INACTIVE);
+
+  let outage = true;
+  server.override("GET mobile.bff.melcloudhome.com/context", () =>
+    outage ? textResponse(503, "Service Unavailable") : undefined,
+  );
+
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(await readCharacteristic(active), C.Active.INACTIVE, "one failed poll is tolerated");
+
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.equal(
+    await hapStatusOf(readCharacteristic(active)),
+    HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+    "two failed polls answer No Response",
+  );
+
+  outage = false;
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(await readCharacteristic(active), C.Active.INACTIVE, "the next good poll recovers");
+});
