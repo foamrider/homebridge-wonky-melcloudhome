@@ -24,10 +24,18 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
   patch: Partial<TUnit>;
 };
 
+/** Where the fields of a pending batch came from (see currentWriteId). */
+export type ChangeOrigin<TChange> = {
+  /** The HomeKit write that the incoming change belongs to. */
+  writeId: number;
+  /** The HomeKit write that last set `field` in the pending batch. */
+  writeIdOf(field: Extract<keyof TChange, string>): number | undefined;
+};
+
 type PendingWrite<TChange> = {
   change: TChange;
-  /** The HomeKit write that the latest change came from (see currentWriteId). */
-  lastWriteId: number;
+  /** For each field of `change`, the HomeKit write that last set it. */
+  fieldWriteIds: Map<string, number>;
   done: Promise<void>;
   /** Holds the batch until no change has arrived for `quietMs`, at most MAX_QUIET_MS after the first. */
   extendQuiet(quietMs: number): void;
@@ -102,12 +110,13 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   protected abstract refreshCharacteristics(): void;
 
   /**
-   * Merges a change into the pending batch. `sameWrite` is true when both came from one HomeKit
-   * write (a scene, or Siri setting several characteristics); otherwise the incoming change is a
-   * later, separate action. By default a later value replaces an earlier one field by field.
+   * Merges a change into the pending batch. `origin` tells which HomeKit write (a scene, or Siri
+   * setting several characteristics, is one write) each field came from, so a subclass can tell a
+   * field of the same write from one of a later, separate action. By default a later value
+   * replaces an earlier one field by field.
    */
-  protected mergeChange(pending: TChange, incoming: TChange, sameWrite: boolean): void {
-    void sameWrite;
+  protected mergeChange(pending: TChange, incoming: TChange, origin: ChangeOrigin<TChange>): void {
+    void origin;
     Object.assign(pending, incoming);
   }
 
@@ -261,8 +270,13 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     const pending = this.pendingWrite;
     if (pending) {
       const writeId = this.currentWriteId();
-      this.mergeChange(pending.change, change, pending.lastWriteId === writeId);
-      pending.lastWriteId = writeId;
+      this.mergeChange(pending.change, change, {
+        writeId,
+        writeIdOf: (field) => pending.fieldWriteIds.get(field),
+      });
+      for (const field of Object.keys(change)) {
+        pending.fieldWriteIds.set(field, writeId);
+      }
       if (quietMs > 0) {
         pending.extendQuiet(quietMs);
       }
@@ -282,7 +296,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
     const next: PendingWrite<TChange> = {
       change: { ...change },
-      lastWriteId: this.currentWriteId(),
+      fieldWriteIds: new Map(Object.keys(change).map((field) => [field, this.currentWriteId()])),
       done,
       extendQuiet: (ms) => {
         quietUntil = Math.min(Date.now() + ms, firstChangeAt + MAX_QUIET_MS);

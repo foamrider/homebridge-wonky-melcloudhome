@@ -596,6 +596,56 @@ describe("ATA writes that overlap a slow request", () => {
     }
   });
 
+  test("in one HomeKit write, an explicit Auto wins over a slider position, whatever the order", async (t) => {
+    for (const order of ["auto first", "speed first"] as const) {
+      await t.test(order, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+        const { fan, C, calls } = setup();
+        const fanService = required(fan);
+        const auto = () =>
+          writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO);
+        const speed = () => writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), 60);
+
+        const writes = order === "auto first" ? [auto(), speed()] : [speed(), auto()];
+        await settle();
+        t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+        await Promise.all(writes);
+
+        assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
+      });
+    }
+  });
+
+  test("a later write with Manual and a speed replaces an earlier fan off", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    const { heaterCooler, fan, C, client, calls } = setup();
+    const fanService = required(fan);
+    const release = client.hold();
+    const mode = writeCharacteristic(
+      heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+      C.TargetHeaterCoolerState.COOL,
+    );
+    await settle();
+
+    const writes = [writeCharacteristic(fanService.getCharacteristic(C.Active), C.Active.INACTIVE)];
+    await settle();
+    t.mock.timers.tick(100);
+    writes.push(
+      writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.MANUAL),
+      writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), 60),
+    );
+    await settle();
+    release();
+    await mode;
+    t.mock.timers.tick(1_000);
+    await Promise.all(writes);
+
+    assert.deepEqual(calls(), [
+      ["setAtaMode", "ata-1", "Cool"],
+      ["setAtaFanSpeed", "ata-1", "Three"],
+    ]);
+  });
+
   test("Auto after the slider went to 0 % sends Auto and keeps the AC on", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
     const { heaterCooler, fan, C, client, calls } = setup();

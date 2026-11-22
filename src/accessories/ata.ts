@@ -18,7 +18,7 @@ import {
   toHapName,
   type HeaterCoolerTarget,
 } from "../utils/mapping";
-import { UnitAccessory, type PlannedWrite } from "./shared";
+import { UnitAccessory, type ChangeOrigin, type PlannedWrite } from "./shared";
 
 /** How long the fan speed slider must be still before its speed is sent. */
 export const FAN_SLIDER_QUIET_MS = 500;
@@ -203,12 +203,22 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     return { calls, patch };
   }
 
-  // The slider position implies power and Auto replaces a speed, so the order of actions matters.
-  // Within one HomeKit write, an explicit Active value decides power. Across separate actions the
-  // later one wins: a slider move replaces an earlier Active value, and Auto an earlier position.
-  protected override mergeChange(pending: AtaChange, incoming: AtaChange, sameWrite: boolean): void {
-    if (incoming.rotationSpeed !== undefined && incoming.power === undefined && !sameWrite) {
-      pending.power = undefined;
+  // The slider position implies power and a manual speed, and Auto replaces a speed, so the order
+  // of actions matters. Within one HomeKit write, explicit Active and fan mode values win over the
+  // slider. Across separate actions the later one wins: a slider move replaces Active and fan mode
+  // values from an earlier write, and Auto replaces an earlier position.
+  protected override mergeChange(
+    pending: AtaChange,
+    incoming: AtaChange,
+    origin: ChangeOrigin<AtaChange>,
+  ): void {
+    if (incoming.rotationSpeed !== undefined) {
+      if (incoming.power === undefined && origin.writeIdOf("power") !== origin.writeId) {
+        pending.power = undefined;
+      }
+      if (incoming.fanMode === undefined && origin.writeIdOf("fanMode") !== origin.writeId) {
+        pending.fanMode = undefined;
+      }
     }
     if (incoming.fanMode === "auto") {
       pending.rotationSpeed = undefined;
@@ -274,7 +284,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       fanService
         .getCharacteristic(Characteristic.RotationSpeed)
         .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
-      (value) => ({ rotationSpeed: Number(value), fanMode: "manual" }),
+      (value) => ({ rotationSpeed: Number(value) }),
       FAN_SLIDER_QUIET_MS,
     );
 
