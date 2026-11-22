@@ -578,6 +578,51 @@ describe("ATA writes that overlap a slow request", () => {
     }
   });
 
+  test("in one HomeKit write, an explicit Active decides power, whatever the order", async (t) => {
+    for (const order of ["active first", "speed first"] as const) {
+      await t.test(order, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+        const { heaterCooler, fan, C, calls } = setup();
+        const off = () => writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.INACTIVE);
+        const speed = () => writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+
+        const writes = order === "active first" ? [off(), speed()] : [speed(), off()];
+        await settle();
+        t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+        await Promise.all(writes);
+
+        assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+      });
+    }
+  });
+
+  test("Auto after the slider went to 0 % sends Auto and keeps the AC on", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    const { heaterCooler, fan, C, client, calls } = setup();
+    const fanService = required(fan);
+    const release = client.hold();
+    const mode = writeCharacteristic(
+      heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+      C.TargetHeaterCoolerState.COOL,
+    );
+    await settle();
+
+    const writes = [writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), 0)];
+    await settle();
+    t.mock.timers.tick(100);
+    writes.push(writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO));
+    await settle();
+    release();
+    await mode;
+    t.mock.timers.tick(1_000);
+    await Promise.all(writes);
+
+    assert.deepEqual(calls(), [
+      ["setAtaMode", "ata-1", "Cool"],
+      ["setAtaFanSpeed", "ata-1", "Auto"],
+    ]);
+  });
+
   test("in one pending batch, the later of Auto and a slider move wins", async (t) => {
     const cases: Array<[first: "auto" | "slider", expected: AtaFanSpeed]> = [
       ["auto", "Three"],

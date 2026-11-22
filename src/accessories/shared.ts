@@ -26,6 +26,8 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
 
 type PendingWrite<TChange> = {
   change: TChange;
+  /** The HomeKit write that the latest change came from (see currentWriteId). */
+  lastWriteId: number;
   done: Promise<void>;
   /** Holds the batch until no change has arrived for `quietMs`, at most MAX_QUIET_MS after the first. */
   extendQuiet(quietMs: number): void;
@@ -56,6 +58,8 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   private reachable = true;
   private lastWriteCompletedAt = 0;
   private pendingWrite: PendingWrite<TChange> | undefined;
+  private writeId = 0;
+  private writeIdOpen = false;
   /** Settles when the latest batch has been sent, or has failed. */
   private lastWrite: Promise<void> = Promise.resolve();
 
@@ -96,6 +100,16 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
   /** Pushes the current unit state into every characteristic. */
   protected abstract refreshCharacteristics(): void;
+
+  /**
+   * Merges a change into the pending batch. `sameWrite` is true when both came from one HomeKit
+   * write (a scene, or Siri setting several characteristics); otherwise the incoming change is a
+   * later, separate action. By default a later value replaces an earlier one field by field.
+   */
+  protected mergeChange(pending: TChange, incoming: TChange, sameWrite: boolean): void {
+    void sameWrite;
+    Object.assign(pending, incoming);
+  }
 
   /** Turns one batch of HomeKit writes into client calls. An empty plan sends nothing. */
   protected abstract planWrite(change: TChange): PlannedWrite<TUnit>;
@@ -209,6 +223,19 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     }
   }
 
+  // HAP runs the handlers of every characteristic in one HomeKit write before the next macrotask,
+  // so changes that share this number came from the same write.
+  private currentWriteId(): number {
+    if (!this.writeIdOpen) {
+      this.writeId += 1;
+      this.writeIdOpen = true;
+      setImmediate(() => {
+        this.writeIdOpen = false;
+      });
+    }
+    return this.writeId;
+  }
+
   private assertReachable(): void {
     if (!this.reachable) {
       throw this.communicationFailure();
@@ -233,7 +260,9 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   private queueWrite(change: TChange, quietMs: number): Promise<void> {
     const pending = this.pendingWrite;
     if (pending) {
-      Object.assign(pending.change, change);
+      const writeId = this.currentWriteId();
+      this.mergeChange(pending.change, change, pending.lastWriteId === writeId);
+      pending.lastWriteId = writeId;
       if (quietMs > 0) {
         pending.extendQuiet(quietMs);
       }
@@ -253,6 +282,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
     const next: PendingWrite<TChange> = {
       change: { ...change },
+      lastWriteId: this.currentWriteId(),
       done,
       extendQuiet: (ms) => {
         quietUntil = Math.min(Date.now() + ms, firstChangeAt + MAX_QUIET_MS);

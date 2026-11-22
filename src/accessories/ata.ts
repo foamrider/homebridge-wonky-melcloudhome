@@ -203,6 +203,19 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     return { calls, patch };
   }
 
+  // The slider position implies power and Auto replaces a speed, so the order of actions matters.
+  // Within one HomeKit write, an explicit Active value decides power. Across separate actions the
+  // later one wins: a slider move replaces an earlier Active value, and Auto an earlier position.
+  protected override mergeChange(pending: AtaChange, incoming: AtaChange, sameWrite: boolean): void {
+    if (incoming.rotationSpeed !== undefined && incoming.power === undefined && !sameWrite) {
+      pending.power = undefined;
+    }
+    if (incoming.fanMode === "auto") {
+      pending.rotationSpeed = undefined;
+    }
+    Object.assign(pending, incoming);
+  }
+
   private configureHeaterCooler(): void {
     const { Characteristic } = this.api.hap;
     const { capabilities } = this.unit;
@@ -255,23 +268,13 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
           ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
           : [Characteristic.TargetFanState.MANUAL],
       }),
-      // Auto and a slider move can join one batch as separate actions, so each one clears the
-      // other and the later action wins. Manual keeps a slider position, which it agrees with.
-      (value) =>
-        value === Characteristic.TargetFanState.AUTO
-          ? { fanMode: "auto", rotationSpeed: undefined }
-          : { fanMode: "manual" },
+      (value) => ({ fanMode: value === Characteristic.TargetFanState.AUTO ? "auto" : "manual" }),
     );
     this.bind(
       fanService
         .getCharacteristic(Characteristic.RotationSpeed)
         .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
-      // A slider move also settles power against an earlier Active write in the same batch:
-      // 0 % is off, and any other position lets the position decide.
-      (value) => {
-        const rotationSpeed = Number(value);
-        return { rotationSpeed, fanMode: "manual", power: rotationSpeed > 0 ? undefined : false };
-      },
+      (value) => ({ rotationSpeed: Number(value), fanMode: "manual" }),
       FAN_SLIDER_QUIET_MS,
     );
 
