@@ -27,6 +27,8 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
 type PendingWrite<TChange> = {
   change: TChange;
   done: Promise<void>;
+  /** Sends the batch once no change has arrived for `quietMs`; each call moves the send time. */
+  sendAfterQuiet(quietMs: number): void;
 };
 
 /**
@@ -90,10 +92,14 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   /** Turns one batch of HomeKit writes into client calls. An empty plan sends nothing. */
   protected abstract planWrite(change: TChange): PlannedWrite<TUnit>;
 
-  /** Answers reads with the pushed value and, with `toChange`, queues writes as unit changes. */
+  /**
+   * Answers reads with the pushed value and, with `toChange`, queues writes as unit changes.
+   * With `quietMs`, a write waits until the characteristic has been still for that long.
+   */
   protected bind(
     characteristic: Characteristic,
     toChange?: (value: CharacteristicValue) => TChange,
+    quietMs = 0,
   ): void {
     characteristic.onGet(() => {
       this.assertReachable();
@@ -103,7 +109,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     if (toChange) {
       characteristic.onSet((value) => {
         this.assertReachable();
-        return this.queueWrite(toChange(value));
+        return this.queueWrite(toChange(value), quietMs);
       });
     }
   }
@@ -130,12 +136,16 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     name: string,
     fallbackName: string,
   ): Service {
-    const { Characteristic } = this.api.hap;
     const safeName = toHapName(name, fallbackName);
     const service =
       this.accessory.getServiceById(type, subtype) ??
       this.accessory.addService(type, safeName, subtype);
+    return this.nameService(service, safeName);
+  }
 
+  /** Gives a secondary service a HomeKit-safe Name and, the first time, a ConfiguredName. */
+  protected nameService(service: Service, safeName: string): Service {
+    const { Characteristic } = this.api.hap;
     service.setCharacteristic(Characteristic.Name, safeName);
     // iOS 16+ shows ConfiguredName for secondary services. It is set only once, so a name the
     // user gives the service in the Home app survives restarts.
@@ -203,21 +213,43 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
   // HAP starts the handlers of every characteristic in one HomeKit write in the same tick, so
   // changes queued before the next macrotask belong to one user action and are planned together.
-  private queueWrite(change: TChange): Promise<void> {
-    if (this.pendingWrite) {
-      Object.assign(this.pendingWrite.change, change);
-      return this.pendingWrite.done;
+  // A slider drag is a stream of separate writes instead; `quietMs` holds the batch until the
+  // stream stops, because the unit can settle on an earlier value when they arrive in a row.
+  private queueWrite(change: TChange, quietMs: number): Promise<void> {
+    const pending = this.pendingWrite;
+    if (pending) {
+      Object.assign(pending.change, change);
+      if (quietMs > 0) {
+        pending.sendAfterQuiet(quietMs);
+      }
+      return pending.done;
     }
 
-    const pending: PendingWrite<TChange> = {
+    let release = (): void => undefined;
+    let immediate: NodeJS.Immediate | undefined;
+    let timeout: NodeJS.Timeout | undefined;
+    const ready = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const next: PendingWrite<TChange> = {
       change: { ...change },
-      done: new Promise<void>((resolve) => setImmediate(resolve)).then(() => {
+      done: ready.then(() => {
         this.pendingWrite = undefined;
-        return this.sendWrite(pending.change);
+        return this.sendWrite(next.change);
       }),
+      sendAfterQuiet: (ms) => {
+        clearImmediate(immediate);
+        clearTimeout(timeout);
+        timeout = setTimeout(release, ms);
+      },
     };
-    this.pendingWrite = pending;
-    return pending.done;
+    this.pendingWrite = next;
+    if (quietMs > 0) {
+      next.sendAfterQuiet(quietMs);
+    } else {
+      immediate = setImmediate(release);
+    }
+    return next.done;
   }
 
   private async sendWrite(change: TChange): Promise<void> {

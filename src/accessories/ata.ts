@@ -20,6 +20,9 @@ import {
 } from "../utils/mapping";
 import { UnitAccessory, type PlannedWrite } from "./shared";
 
+/** How long the fan speed slider must be still before its speed is sent. */
+export const FAN_SLIDER_QUIET_MS = 500;
+
 /** The unit changes that one batch of HomeKit writes asks for. */
 type AtaChange = {
   power?: boolean;
@@ -62,7 +65,12 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     );
 
     if (this.config.enableFan && this.fanSpeeds.length > 0) {
-      this.fanService = this.secondaryService(Service.Fanv2, "fan", `${this.unit.name} Fan`, "Fan");
+      // No subtype, as the plugin always created the fan, so existing fan tiles keep their room.
+      const fanName = toHapName(`${this.unit.name} Fan`, "Fan");
+      this.fanService = this.nameService(
+        this.accessory.getService(Service.Fanv2) ?? this.accessory.addService(Service.Fanv2, fanName),
+        fanName,
+      );
     }
     if (this.config.enableStandby && capabilities.hasStandby) {
       this.standbyService = this.secondaryService(
@@ -251,6 +259,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
           ? { fanSpeed: getFanSpeedForPercent(percent, this.fanSpeeds) }
           : { power: false };
       },
+      FAN_SLIDER_QUIET_MS,
     );
 
     if (this.swingEnabled) {

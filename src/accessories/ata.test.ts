@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 
-import type { PlatformAccessory, Service } from "homebridge";
+import type { Characteristic, CharacteristicValue, PlatformAccessory, Service } from "homebridge";
 
 import { hapStatusOf, readCharacteristic, writeCharacteristic } from "../testing/hap";
 import type { TestHomebridgeApi } from "../testing/homebridge";
 import { ataCapabilities, ataUnit, createAccessoryHarness, testConfig } from "../testing/units";
 import type { AtaUnit, MelCloudHomeConfig } from "../types";
-import { AtaAccessory } from "./ata";
+import { AtaAccessory, FAN_SLIDER_QUIET_MS } from "./ata";
 
 const setup = (
   unit: AtaUnit = ataUnit(),
@@ -26,7 +26,7 @@ const setup = (
   });
   const { Characteristic: C, Service: S } = harness.api.hap;
   const heaterCooler = required(harness.accessory.getService(S.HeaterCooler));
-  const fan = harness.accessory.getServiceById(S.Fanv2, "fan");
+  const fan = harness.accessory.getService(S.Fanv2);
   const standby = harness.accessory.getServiceById(S.Switch, "standby");
   const calls = () => harness.client.calls.map((call) => [call.method, ...call.args]);
   const bursts = () => new Set(harness.client.calls.map((call) => call.burst)).size;
@@ -40,6 +40,18 @@ const required = (service: Service | undefined): Service => {
 
 /** Lets the post-write refresh run, which HAP's own value assignment would otherwise mask. */
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** Writes the fan speed slider and lets it stay still; needs mocked setTimeout. */
+const writeSlider = async (
+  t: TestContext,
+  characteristic: Characteristic,
+  value: CharacteristicValue,
+): Promise<void> => {
+  const write = writeCharacteristic(characteristic, value);
+  await settle();
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await write;
+};
 
 describe("ATA accessory information and names", () => {
   test("AccessoryInformation identifies the unit", () => {
@@ -312,12 +324,13 @@ describe("ATA fan", () => {
     assert.equal(speed.value, 200 / 3);
   });
 
-  test("RotationSpeed maps only to the unit's numbered speeds", async () => {
+  test("RotationSpeed maps only to the unit's numbered speeds", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const { fan, C, calls } = setup(ataUnit({ capabilities: ataCapabilities({ numberOfFanSpeeds: 3 }) }));
     const speed = required(fan).getCharacteristic(C.RotationSpeed);
 
-    await writeCharacteristic(speed, 100 / 3);
-    await writeCharacteristic(speed, 100);
+    await writeSlider(t, speed, 100 / 3);
+    await writeSlider(t, speed, 100);
 
     assert.deepEqual(calls(), [
       ["setAtaFanSpeed", "ata-1", "One"],
@@ -325,7 +338,8 @@ describe("ATA fan", () => {
     ]);
   });
 
-  test("fan power is unit power", async () => {
+  test("fan power is unit power", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const cases: Array<[power: boolean, write: "active" | "speed", value: number, expected: unknown[][]]> = [
       [true, "active", 0, [["setAtaPower", "ata-1", false, undefined]]],
       [false, "active", 1, [["setAtaPower", "ata-1", true, "Cool"]]],
@@ -335,13 +349,34 @@ describe("ATA fan", () => {
     ];
     for (const [power, write, value, expected] of cases) {
       const { fan, C, calls, bursts } = setup(ataUnit({ power, operationMode: "Cool" }));
-      const characteristic = required(fan).getCharacteristic(write === "active" ? C.Active : C.RotationSpeed);
-
-      await writeCharacteristic(characteristic, value);
+      if (write === "active") {
+        await writeCharacteristic(required(fan).getCharacteristic(C.Active), value);
+      } else {
+        await writeSlider(t, required(fan).getCharacteristic(C.RotationSpeed), value);
+      }
 
       assert.deepEqual(calls(), expected, `${power} ${write} ${value}`);
       assert.equal(bursts(), 1);
     }
+  });
+
+  test("a slider drag sends only the speed where the slider stops", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { fan, C, calls } = setup();
+    const speed = required(fan).getCharacteristic(C.RotationSpeed);
+
+    const writes: Array<Promise<void>> = [];
+    for (const percent of [20, 60, 100]) {
+      writes.push(writeCharacteristic(speed, percent));
+      await settle();
+      t.mock.timers.tick(200);
+    }
+    await settle();
+    assert.deepEqual(calls(), [], "nothing is sent while the slider moves");
+
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS - 200);
+    await Promise.all(writes);
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Five"]]);
   });
 
   test("Auto is offered only when the unit has an automatic fan speed", () => {
@@ -414,13 +449,13 @@ describe("ATA services that config or capabilities disable", () => {
     }
   });
 
-  test("a legacy fan service without a subtype is replaced", () => {
+  test("an existing fan service keeps its identity, so its HomeKit tile survives", () => {
     const harness = createAccessoryHarness("ata-1");
-    harness.accessory.addService(harness.api.hap.Service.Fanv2, "Living Room Fan");
+    const existingFan = harness.accessory.addService(harness.api.hap.Service.Fanv2, "Living Room Fan");
 
     const { accessory, S, fan } = setup(ataUnit(), testConfig(), harness);
 
     assert.equal(accessory.services.filter((service) => service.UUID === S.Fanv2.UUID).length, 1);
-    assert.equal(fan?.subtype, "fan");
+    assert.equal(fan, existingFan);
   });
 });
