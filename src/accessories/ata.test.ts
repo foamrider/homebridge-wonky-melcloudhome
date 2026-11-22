@@ -620,6 +620,67 @@ describe("ATA writes that overlap a slow request", () => {
     }
   });
 
+  test("the result of one HomeKit write never depends on the order of its fan characteristics", async (t) => {
+    type FanWrite = { kind: "active" | "mode" | "speed"; value: number };
+    const values: Record<FanWrite["kind"], number[]> = { active: [0, 1], mode: [0, 1], speed: [0, 60] };
+    const kindSets: Array<Array<FanWrite["kind"]>> = [
+      ["active", "mode"],
+      ["active", "speed"],
+      ["mode", "speed"],
+      ["active", "mode", "speed"],
+    ];
+    const assignments = (kinds: Array<FanWrite["kind"]>): FanWrite[][] =>
+      kinds.reduce<FanWrite[][]>(
+        (sets, kind) => sets.flatMap((set) => values[kind].map((value) => [...set, { kind, value }])),
+        [[]],
+      );
+    const permutations = (items: FanWrite[]): FanWrite[][] =>
+      items.length <= 1
+        ? [items]
+        : items.flatMap((item, index) =>
+            permutations([...items.slice(0, index), ...items.slice(index + 1)]).map((rest) => [item, ...rest]),
+          );
+
+    const run = async (unit: AtaUnit, writes: FanWrite[]): Promise<unknown[][]> => {
+      t.mock.timers.reset();
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+      const { fan, C, calls } = setup(unit);
+      const fanService = required(fan);
+      const characteristic = {
+        active: fanService.getCharacteristic(C.Active),
+        mode: fanService.getCharacteristic(C.TargetFanState),
+        speed: fanService.getCharacteristic(C.RotationSpeed),
+      };
+      const pending = writes.map((write) => writeCharacteristic(characteristic[write.kind], write.value));
+      await settle();
+      t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+      await Promise.all(pending);
+      return calls();
+    };
+
+    for (const unit of [
+      ataUnit({ power: true, setFanSpeed: "Three" }),
+      ataUnit({ power: true, setFanSpeed: "Auto" }),
+      ataUnit({ power: false, setFanSpeed: "Three" }),
+      ataUnit({ power: false, setFanSpeed: "Auto" }),
+    ]) {
+      for (const kinds of kindSets) {
+        for (const assignment of assignments(kinds)) {
+          const [first, ...others] = permutations(assignment);
+          assert.ok(first);
+          const expected = await run(unit, first);
+          for (const order of others) {
+            assert.deepEqual(
+              await run(unit, order),
+              expected,
+              `power ${unit.power}, fan ${unit.setFanSpeed}: ${JSON.stringify(order)} vs ${JSON.stringify(first)}`,
+            );
+          }
+        }
+      }
+    }
+  });
+
   test("a later write with Manual and a speed replaces an earlier fan off", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
     const { heaterCooler, fan, C, client, calls } = setup();
