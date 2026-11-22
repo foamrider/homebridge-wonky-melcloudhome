@@ -21,7 +21,8 @@ Homebridge platform plugin for Mitsubishi Electric MELCloud Home devices. This r
 - `npm run build`: emits the shipped code to `dist/` with `tsconfig.build.json`.
 - `npm run check`: typecheck, lint, and tests. Run it and `npm run build` before you call a change ready.
 - One test file: `npx tsc -p tsconfig.json && node --test build/<path>.test.js`.
-- CI (`.github/workflows/ci.yml`) runs the same checks on Node 22, 24, and 26 with Homebridge 2.5 and 1.11. To check Homebridge 1.11 locally, run `npm install --no-save homebridge@~1.11.0`, run the checks, then `npm ci`.
+- CI (`.github/workflows/ci.yml`) runs the same checks on Node 22, 24, and 26 with Homebridge 2.5, 1.11, and 1.8 (the lowest supported). To check an older Homebridge locally, run `npm install --no-save homebridge@~1.8.0` (or `~1.11.0`), run the checks, then `npm ci`.
+- Check that every Homebridge API you call exists in Homebridge 1.8; for example, `PlatformAccessory.updateDisplayName` arrived in 1.9.
 
 ## Tests
 

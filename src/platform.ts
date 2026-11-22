@@ -71,6 +71,11 @@ const FALLBACK_NAMES: Record<UnitType, string> = { ata: "Air Conditioner", atw: 
 
 const accessoryName = (unit: MelCloudUnit): string => toHapName(unit.name, FALLBACK_NAMES[unit.type]);
 
+type RenamableAccessory = { updateDisplayName(name: string): void };
+
+const canRename = (accessory: object): accessory is RenamableAccessory =>
+  typeof Reflect.get(accessory, "updateDisplayName") === "function";
+
 const describeError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -295,12 +300,22 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
 
   // HAP checks the name of every accessory that Homebridge restores. A name it rejects is logged at
   // each start and can keep the Home app from adding the accessory, so it is replaced once.
+  // Homebridge 1.8 has no rename API (updateDisplayName arrived in 1.9.0), so there the old name
+  // stays. Drop this check when the peer range no longer includes Homebridge 1.8.
   private repairName(accessory: PlatformAccessory, unit: MelCloudUnit): void {
-    const safeName = toHapName(accessory.displayName, accessoryName(unit));
-    if (safeName !== accessory.displayName) {
-      accessory.updateDisplayName(safeName);
-      this.api.updatePlatformAccessories([accessory]);
+    const currentName = accessory.displayName;
+    const safeName = toHapName(currentName, accessoryName(unit));
+    if (safeName === currentName) {
+      return;
     }
+
+    if (!canRename(accessory)) {
+      this.log.debug("This Homebridge version cannot rename %s; keeping its name.", currentName);
+      return;
+    }
+
+    accessory.updateDisplayName(safeName);
+    this.api.updatePlatformAccessories([accessory]);
   }
 
   /** The type of the handler, or for a cached accessory without one, the type it was created for. */

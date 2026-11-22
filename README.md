@@ -96,7 +96,7 @@ npm run check   # typecheck, lint, and tests
 npm run build
 ```
 
-Tests use Node's built-in test runner and never contact MELCloud Home. CI runs them on Node 22, 24, and 26 with Homebridge 2.5 and 1.11.
+Tests use Node's built-in test runner and never contact MELCloud Home. CI runs them on Node 22, 24, and 26 with Homebridge 2.5, 1.11, and 1.8.
 
 ## Upgrading From Earlier Versions
 

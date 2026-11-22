@@ -664,23 +664,53 @@ describe("accessory registration (C9)", () => {
     assert.equal(harness.calls.registered.length, 2);
   });
 
-  test("accessory names are made safe for HomeKit, also for cached accessories", async () => {
-    const harness = setup({
-      cached: (api) => [cachedHeaterCooler(api, ataUnit("old", { name: "Varmepumpe #1" }))],
-    });
-    harness.session.units = [
-      ataUnit("old", { name: "Varmepumpe #1" }),
-      ataUnit("new", { name: "Living Room A/C" }),
-    ];
+  test("a new accessory gets a name that HomeKit accepts", async () => {
+    const harness = setup();
+    harness.session.units = [ataUnit("new", { name: "Living Room A/C" })];
     await harness.launch();
 
     assert.deepEqual(
       harness.calls.registered.map((accessory) => accessory.displayName),
       ["Living Room A C"],
     );
+  });
+
+  test("a cached accessory with a name HomeKit rejects is renamed once", async (t) => {
+    const harness = setup({
+      cached: (api) => [cachedHeaterCooler(api, ataUnit("old", { name: "Varmepumpe #1" }))],
+    });
     const cached = harness.cached[0];
-    assert.equal(cached?.displayName, "Varmepumpe 1");
-    assert.ok(cached && harness.calls.updated.includes(cached), "the new name is persisted");
+    assert.ok(cached);
+    if (typeof Reflect.get(cached, "updateDisplayName") !== "function") {
+      t.skip("this Homebridge version cannot rename accessories; see the Homebridge 1.8 test");
+      return;
+    }
+    harness.session.units = [ataUnit("old", { name: "Varmepumpe #1" })];
+    await harness.launch();
+
+    assert.equal(cached.displayName, "Varmepumpe 1");
+    assert.ok(harness.calls.updated.includes(cached), "the new name is persisted");
+  });
+
+  test("on Homebridge 1.8, which cannot rename, a cached accessory keeps its name and still works", async () => {
+    const harness = setup({
+      cached: (api) => {
+        const accessory = cachedHeaterCooler(api, ataUnit("old", { name: "Varmepumpe #1" }));
+        // Homebridge 1.8's PlatformAccessory has no updateDisplayName.
+        Object.defineProperty(accessory, "updateDisplayName", { value: undefined });
+        return [accessory];
+      },
+    });
+    harness.session.units = [ataUnit("old", { name: "Varmepumpe #1" }), ataUnit("new")];
+    await harness.launch();
+
+    assert.equal(harness.cached[0]?.displayName, "Varmepumpe #1");
+    assert.deepEqual(
+      harness.created.map((handler) => handler.unitId).sort(),
+      ["new", "old"],
+      "both units get a handler",
+    );
+    assert.deepEqual(levels(harness.entries, "error"), []);
   });
 
   test("a cached accessory without a stored type is reused", async () => {
