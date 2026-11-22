@@ -664,6 +664,25 @@ describe("accessory registration (C9)", () => {
     assert.equal(harness.calls.registered.length, 2);
   });
 
+  test("accessory names are made safe for HomeKit, also for cached accessories", async () => {
+    const harness = setup({
+      cached: (api) => [cachedHeaterCooler(api, ataUnit("old", { name: "Varmepumpe #1" }))],
+    });
+    harness.session.units = [
+      ataUnit("old", { name: "Varmepumpe #1" }),
+      ataUnit("new", { name: "Living Room A/C" }),
+    ];
+    await harness.launch();
+
+    assert.deepEqual(
+      harness.calls.registered.map((accessory) => accessory.displayName),
+      ["Living Room A C"],
+    );
+    const cached = harness.cached[0];
+    assert.equal(cached?.displayName, "Varmepumpe 1");
+    assert.ok(cached && harness.calls.updated.includes(cached), "the new name is persisted");
+  });
+
   test("a cached accessory without a stored type is reused", async () => {
     const harness = setup({
       cached: (api) => [cachedHeaterCooler(api, ataUnit("a"), undefined)],

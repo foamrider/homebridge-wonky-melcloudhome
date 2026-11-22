@@ -26,6 +26,7 @@ import { AtaAccessory } from "./accessories/ata";
 import { AtwAccessory } from "./accessories/atw";
 import { Backoff, formatDuration } from "./backoff";
 import { RefreshScheduler } from "./refresh";
+import { toHapName } from "./utils/mapping";
 
 const REFRESH_DEBOUNCE_MS = 2_000;
 const UNREACHABLE_AFTER_FAILURES = 2;
@@ -65,6 +66,10 @@ const DEFAULT_HANDLERS: HandlerFactories = {
   ata: (deps) => new AtaAccessory(deps),
   atw: (deps) => new AtwAccessory(deps),
 };
+
+const FALLBACK_NAMES: Record<UnitType, string> = { ata: "Air Conditioner", atw: "Heat Pump" };
+
+const accessoryName = (unit: MelCloudUnit): string => toHapName(unit.name, FALLBACK_NAMES[unit.type]);
 
 const describeError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -262,12 +267,13 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
 
     if (!accessory) {
       this.log.info("Adding MELCloud Home unit %s.", unit.name);
-      accessory = new this.api.platformAccessory(unit.name, uuid);
+      accessory = new this.api.platformAccessory(accessoryName(unit), uuid);
       this.createHandler(runtime, accessory, unit);
       this.accessories.set(uuid, accessory);
       this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
     } else if (!this.handlers.has(uuid)) {
       this.clearNoResponse(accessory);
+      this.repairName(accessory, unit);
       this.createHandler(runtime, accessory, unit);
     }
 
@@ -284,6 +290,16 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
     } else if (entry?.type === "atw" && unit.type === "atw") {
       entry.handler.update(unit, fetchedAt);
       entry.handler.setReachable(true);
+    }
+  }
+
+  // HAP checks the name of every accessory that Homebridge restores. A name it rejects is logged at
+  // each start and can keep the Home app from adding the accessory, so it is replaced once.
+  private repairName(accessory: PlatformAccessory, unit: MelCloudUnit): void {
+    const safeName = toHapName(accessory.displayName, accessoryName(unit));
+    if (safeName !== accessory.displayName) {
+      accessory.updateDisplayName(safeName);
+      this.api.updatePlatformAccessories([accessory]);
     }
   }
 
