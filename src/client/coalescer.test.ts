@@ -34,7 +34,7 @@ afterEach(() => {
   mock.timers.reset();
 });
 
-test("writes that start within 10 ms are sent as one request with an 8 s deadline", async () => {
+test("writes that start within 10 ms are sent as one request with a 6.5 s deadline", async () => {
   const { coalescer, sent } = createCoalescer();
 
   const first = coalescer.submit("unit-1", { power: true });
@@ -43,7 +43,7 @@ test("writes that start within 10 ms are sent as one request with an 8 s deadlin
   mock.timers.tick(1);
   await Promise.all([first, second]);
 
-  assert.deepEqual(sent, [{ unitId: "unit-1", fields: { power: true, setTemperature: 21 }, deadline: 58_000 }]);
+  assert.deepEqual(sent, [{ unitId: "unit-1", fields: { power: true, setTemperature: 21 }, deadline: 56_500 }]);
 });
 
 test("a write after the window starts a new request", async () => {

@@ -24,7 +24,7 @@ Homebridge start
 
 ## Requests (`src/utils/http.ts`, `src/utils/pacer.ts`)
 - One serialized queue with 500 ms between requests, a 15 s timeout per request, and a 2 MiB response limit enforced while reading. The push credential request has its own queue and a 5 s timeout, so a stalled push service never holds up control writes.
-- Control writes for one unit that start within 10 ms of each other go out as one PUT. The two vane axes never share a request. A write that is not sent within 8 s fails and is dropped, so HomeKit never sees a late change.
+- Control writes for one unit that start within 10 ms of each other go out as one PUT. The two vane axes never share a request. A write that is not sent within 6.5 s fails and is dropped. With the accessory's 1.5 s planning budget, nothing is sent after HAP's 9 s write timeout, so HomeKit never sees a late change.
 - Only 2xx is success. 401 and 403 start one token recovery and one retry.
 
 ## Polling and push (`src/platform.ts`, `src/refresh.ts`, `src/backoff.ts`, `src/client/push.ts`)

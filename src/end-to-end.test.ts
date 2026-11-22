@@ -3,6 +3,8 @@ import { test, type TestContext } from "node:test";
 
 import type { PlatformAccessory, PlatformConfig, Service } from "homebridge";
 
+import { MAX_PLAN_DELAY_MS } from "./accessories/shared";
+import { DEFAULT_WRITE_DEADLINE_MS } from "./client/coalescer";
 import { MelCloudHomePlatform } from "./platform";
 import { textResponse } from "./testing/fake-fetch";
 import { createTestClient, FAKE_EMAIL, FAKE_PASSWORD, FakeMelCloud } from "./testing/fake-melcloud";
@@ -113,6 +115,23 @@ const completeWrites = async (t: TestContext, writes: Array<Promise<void>>): Pro
 
 const service = (accessory: PlatformAccessory, found: Service | undefined): Service =>
   required(found, `a service on ${accessory.displayName}`);
+
+test("a write is sent well before HAP's write timeout, or not at all", () => {
+  const { api } = createTestHomebridge();
+  // HAP keeps these private; they are 3 s and 6 s in HAP 0.12, 0.13, and 2.x.
+  const warning: unknown = Reflect.get(api.hap.Accessory, "TIMEOUT_WARNING");
+  const afterWarning: unknown = Reflect.get(api.hap.Accessory, "TIMEOUT_AFTER_WARNING");
+  assert.equal(typeof warning, "number");
+  assert.equal(typeof afterWarning, "number");
+  const hapTimeoutMs = Number(warning) + Number(afterWarning);
+
+  // The accessory plans a write within its budget, then the client sends it within its deadline.
+  const latestDispatchMs = MAX_PLAN_DELAY_MS + DEFAULT_WRITE_DEADLINE_MS;
+  assert.ok(
+    latestDispatchMs <= hapTimeoutMs - 1_000,
+    `the latest send at ${latestDispatchMs} ms leaves less than 1 s before HAP's ${hapTimeoutMs} ms`,
+  );
+});
 
 test("a HomeKit scene that turns an AC on sends one request with power, mode, and setpoint", async (t) => {
   const { server, api, accessory, entries } = await startPlatform(t);

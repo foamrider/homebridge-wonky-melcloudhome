@@ -1,5 +1,8 @@
 export const DEFAULT_COALESCE_WINDOW_MS = 10;
-export const DEFAULT_WRITE_DEADLINE_MS = 8_000;
+// HAP gives a HomeKit write 9 s (3 s, then 6 s more). An accessory may hold a write up to 1.5 s
+// before the client gets it, so a write still unsent after 6.5 s fails; that leaves about 1 s for
+// the request itself, and nothing is sent after HomeKit has already reported the write as failed.
+export const DEFAULT_WRITE_DEADLINE_MS = 6_500;
 
 /** Sends one unit's merged fields as one request; `deadline` (epoch ms) bounds its time in the queue. */
 export type SendFields<TFields> = (unitId: string, fields: Partial<TFields>, deadline: number) => Promise<void>;
