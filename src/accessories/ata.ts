@@ -255,13 +255,18 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
           ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
           : [Characteristic.TargetFanState.MANUAL],
       }),
-      (value) => ({ fanMode: value === Characteristic.TargetFanState.AUTO ? "auto" : "manual" }),
+      // Auto and a slider move can join one batch as separate actions, so each one clears the
+      // other and the later action wins. Manual keeps a slider position, which it agrees with.
+      (value) =>
+        value === Characteristic.TargetFanState.AUTO
+          ? { fanMode: "auto", rotationSpeed: undefined }
+          : { fanMode: "manual" },
     );
     this.bind(
       fanService
         .getCharacteristic(Characteristic.RotationSpeed)
         .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
-      (value) => ({ rotationSpeed: Number(value) }),
+      (value) => ({ rotationSpeed: Number(value), fanMode: "manual" }),
       FAN_SLIDER_QUIET_MS,
     );
 

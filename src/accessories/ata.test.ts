@@ -6,7 +6,7 @@ import type { Characteristic, CharacteristicValue, PlatformAccessory, Service } 
 import { hapStatusOf, readCharacteristic, writeCharacteristic } from "../testing/hap";
 import type { TestHomebridgeApi } from "../testing/homebridge";
 import { ataCapabilities, ataUnit, createAccessoryHarness, testConfig } from "../testing/units";
-import type { AtaUnit, MelCloudHomeConfig } from "../types";
+import type { AtaFanSpeed, AtaUnit, MelCloudHomeConfig } from "../types";
 import { AtaAccessory, FAN_SLIDER_QUIET_MS } from "./ata";
 import { MAX_PLAN_DELAY_MS } from "./shared";
 
@@ -542,6 +542,44 @@ describe("ATA writes that overlap a slow request", () => {
       ["setAtaMode", "ata-1", "Cool"],
       ["setAtaFanSpeed", "ata-1", "Three"],
     ]);
+  });
+
+  test("in one pending batch, the later of Auto and a slider move wins", async (t) => {
+    const cases: Array<[first: "auto" | "slider", expected: AtaFanSpeed]> = [
+      ["auto", "Three"],
+      ["slider", "Auto"],
+    ];
+    for (const [first, expected] of cases) {
+      await t.test(`${first} first`, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+        const { heaterCooler, fan, C, client, calls } = setup(ataUnit({ setFanSpeed: "Two" }));
+        const fanService = required(fan);
+        const auto = () =>
+          writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO);
+        const slider = () => writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), 60);
+        const release = client.hold();
+        const mode = writeCharacteristic(
+          heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+          C.TargetHeaterCoolerState.COOL,
+        );
+        await settle();
+
+        const writes = [first === "auto" ? auto() : slider()];
+        await settle();
+        t.mock.timers.tick(100);
+        writes.push(first === "auto" ? slider() : auto());
+        await settle();
+        release();
+        await mode;
+        t.mock.timers.tick(1_000);
+        await Promise.all(writes);
+
+        assert.deepEqual(calls(), [
+          ["setAtaMode", "ata-1", "Cool"],
+          ["setAtaFanSpeed", "ata-1", expected],
+        ]);
+      });
+    }
   });
 
   test("a poll that lands during a power-on cannot leave a different mode than the one sent", async () => {
