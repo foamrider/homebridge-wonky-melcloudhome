@@ -16,8 +16,33 @@ import { FakeHandler, fakeHandlers, FakePushListener, FakeSession } from "./test
 import { hapStatusOf, readCharacteristic, writeCharacteristic } from "./testing/hap";
 import { createTestHomebridge, type TestHomebridgeApi } from "./testing/homebridge";
 import { createTestLog, type LogEntry } from "./testing/logging";
-import { ataUnit, atwUnit } from "./testing/units";
-import type { MelCloudUnit } from "./types";
+import {
+  ataCapabilities,
+  atwCapabilities,
+  ataUnit as baseAtaUnit,
+  atwUnit as baseAtwUnit,
+} from "./testing/units";
+import type { AtaUnit, AtwUnit, MelCloudUnit } from "./types";
+
+/** Platform fixtures: units named after their id, with a fan in Auto and no standby. */
+const ataUnit = (id: string, overrides: Partial<AtaUnit> = {}): AtaUnit =>
+  baseAtaUnit({
+    id,
+    name: `ATA ${id}`,
+    setFanSpeed: "Auto",
+    capabilities: ataCapabilities({ hasStandby: false }),
+    ...overrides,
+  });
+
+/** Platform fixtures: a heat-only unit with a hot water tank and one zone. */
+const atwUnit = (id: string, overrides: Partial<AtwUnit> = {}): AtwUnit =>
+  baseAtwUnit({
+    id,
+    name: `ATW ${id}`,
+    tankWaterTemperature: 48,
+    capabilities: atwCapabilities({ hasCoolingMode: false, hasHalfDegrees: false, hasStandby: false }),
+    ...overrides,
+  });
 
 const START = Date.UTC(2026, 10, 22, 12, 0, 0);
 const SECOND = 1000;

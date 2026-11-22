@@ -1,325 +1,272 @@
-import type {
-  API,
-  CharacteristicValue,
-  Logging,
-  PlatformAccessory,
-  Service,
-} from "homebridge";
+import type { Service } from "homebridge";
 
-import type {
-  AccessoryDeps,
-  AtwUnit,
-  MelCloudHomeConfig,
-  UnitAccessoryHandler,
-  UnitControl,
-} from "../types";
-import { isAtwCoolMode } from "../utils/mapping";
+import type { AccessoryDeps, AtwUnit } from "../types";
+import {
+  ATW_COOLING_STEP,
+  ATW_TANK_RANGE,
+  ATW_ZONE_RANGE,
+  getAtwActivity,
+  getAtwHeatingStep,
+  getAtwZoneModeForTarget,
+  isAtwCoolMode,
+  normalizeSetpoint,
+  toHapName,
+} from "../utils/mapping";
+import { UnitAccessory, type PlannedWrite } from "./shared";
 
-const clamp = (value: number, min: number, max: number): number =>
-  Math.min(max, Math.max(min, value));
+/** The unit changes that one batch of HomeKit writes asks for. */
+type AtwChange = {
+  power?: boolean;
+  target?: "heat" | "cool";
+  heatingThreshold?: number;
+  coolingThreshold?: number;
+  tankTemperature?: number;
+  forcedHotWater?: boolean;
+  standby?: boolean;
+};
 
-export class AtwAccessory implements UnitAccessoryHandler<AtwUnit> {
-  private readonly log: Logging;
-  private readonly accessory: PlatformAccessory;
-  private readonly api: API;
-  private readonly client: UnitControl;
-  private readonly config: MelCloudHomeConfig;
+export class AtwAccessory extends UnitAccessory<AtwUnit, AtwChange> {
   private readonly service: Service;
-  private dhwService?: Service;
-  private dhwPriorityService?: Service;
-  private standbyService?: Service;
-  private unit: AtwUnit;
-  private lastWriteCompletedAt = 0;
+  private readonly hotWaterService?: Service;
+  private readonly hotWaterPriorityService?: Service;
+  private readonly standbyService?: Service;
+  private readonly allowedTargets: Array<"heat" | "cool">;
 
   constructor(deps: AccessoryDeps<AtwUnit>) {
-    const { log, accessory, api, client, config, unit } = deps;
-    this.log = log;
-    this.accessory = accessory;
-    this.api = api;
-    this.client = client;
-    this.config = config;
-    this.unit = unit;
+    super(deps, "Air-to-Water");
+    const { Service } = this.api.hap;
+    const { capabilities } = this.unit;
 
-    this.accessory.context.unitId = unit.id;
-    this.accessory.context.type = "atw";
+    this.allowedTargets = capabilities.hasCoolingMode ? ["heat", "cool"] : ["heat"];
 
     this.service =
-      accessory.getService(api.hap.Service.HeaterCooler) ??
-      accessory.addService(api.hap.Service.HeaterCooler);
-    this.service.setCharacteristic(api.hap.Characteristic.Name, unit.name);
+      this.accessory.getService(Service.HeaterCooler) ??
+      this.accessory.addService(Service.HeaterCooler);
+    this.service.setCharacteristic(
+      this.api.hap.Characteristic.Name,
+      toHapName(this.unit.name, "Heat Pump"),
+    );
 
-    if (config.enableDhw && unit.capabilities.hasHotWater) {
-      this.dhwService =
-        accessory.getService("Hot Water") ??
-        accessory.addService(api.hap.Service.Thermostat, "Hot Water", "dhw");
-      this.dhwService.setCharacteristic(
-        api.hap.Characteristic.Name,
-        `${unit.name} Hot Water`,
+    if (this.config.enableDhw && capabilities.hasHotWater) {
+      this.hotWaterService = this.secondaryService(
+        Service.Thermostat,
+        "dhw",
+        `${this.unit.name} Hot Water`,
+        "Hot Water",
       );
-
-      this.dhwPriorityService =
-        accessory.getService("DHW Priority") ??
-        accessory.addService(api.hap.Service.Switch, "DHW Priority", "dhwPriority");
-      this.dhwPriorityService.setCharacteristic(
-        api.hap.Characteristic.Name,
-        `${unit.name} DHW Priority`,
-      );
-    }
-
-    if (config.enableStandby && unit.capabilities.hasStandby) {
-      this.standbyService =
-        accessory.getService("Standby") ??
-        accessory.addService(api.hap.Service.Switch, "Standby", "standby");
-      this.standbyService.setCharacteristic(
-        api.hap.Characteristic.Name,
-        `${unit.name} Standby`,
+      this.hotWaterPriorityService = this.secondaryService(
+        Service.Switch,
+        "dhwPriority",
+        `${this.unit.name} DHW Priority`,
+        "DHW Priority",
       );
     }
-
-    this.configureCharacteristics();
-  }
-
-  update(unit: AtwUnit, fetchedAt: number): void {
-    if (fetchedAt < this.lastWriteCompletedAt) {
-      return;
+    if (this.config.enableStandby && capabilities.hasStandby) {
+      this.standbyService = this.secondaryService(
+        Service.Switch,
+        "standby",
+        `${this.unit.name} Standby`,
+        "Standby",
+      );
     }
+    this.removeServicesExcept([
+      this.service,
+      this.hotWaterService,
+      this.hotWaterPriorityService,
+      this.standbyService,
+    ]);
 
-    this.unit = unit;
+    this.configureHeaterCooler();
+    this.configureHotWater();
+    this.configureSwitches();
     this.refreshCharacteristics();
   }
 
-  setReachable(): void {}
-
-  private configureCharacteristics(): void {
+  protected refreshCharacteristics(): void {
     const { Characteristic } = this.api.hap;
 
-    this.service
-      .getCharacteristic(Characteristic.Active)
-      .onGet(() => (this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE))
-      .onSet((value) => this.handleActive(value));
-
-    this.service
-      .getCharacteristic(Characteristic.CurrentTemperature)
-      .onGet(() => this.unit.roomTemperatureZone1 ?? 0);
-
-    this.service
-      .getCharacteristic(Characteristic.TargetHeaterCoolerState)
-      .onGet(() => this.getTargetState())
-      .onSet((value) => this.handleTargetState(value));
-
-    this.service
-      .getCharacteristic(Characteristic.CurrentHeaterCoolerState)
-      .onGet(() => this.getCurrentState());
-
-    this.service
-      .getCharacteristic(Characteristic.HeatingThresholdTemperature)
-      .onGet(() => this.unit.setTemperatureZone1 ?? 20)
-      .onSet((value) => this.handleTargetTemperature(value, "heat"));
-
-    this.service
-      .getCharacteristic(Characteristic.CoolingThresholdTemperature)
-      .onGet(() => this.unit.setTemperatureZone1 ?? 20)
-      .onSet((value) => this.handleTargetTemperature(value, "cool"));
-
-    this.service
-      .getCharacteristic(Characteristic.TemperatureDisplayUnits)
-      .onGet(() => Characteristic.TemperatureDisplayUnits.CELSIUS);
-
-    if (this.dhwService) {
-      this.dhwService
-        .getCharacteristic(Characteristic.TargetTemperature)
-        .onGet(() => this.unit.setTankWaterTemperature ?? 50)
-        .onSet((value) => this.handleDhwTemperature(value));
-
-      this.dhwService
-        .getCharacteristic(Characteristic.CurrentTemperature)
-        .onGet(() => this.unit.tankWaterTemperature ?? 0);
-
-      this.dhwService
-        .getCharacteristic(Characteristic.TargetHeatingCoolingState)
-        .onGet(() => Characteristic.TargetHeatingCoolingState.HEAT);
-
-      this.dhwService
-        .getCharacteristic(Characteristic.CurrentHeatingCoolingState)
-        .onGet(() => Characteristic.CurrentHeatingCoolingState.HEAT);
-    }
-
-    if (this.dhwPriorityService) {
-      this.dhwPriorityService
-        .getCharacteristic(Characteristic.On)
-        .onGet(() => this.unit.forcedHotWaterMode)
-        .onSet((value) => this.handleDhwPriority(value));
-    }
-
-    if (this.standbyService) {
-      this.standbyService
-        .getCharacteristic(Characteristic.On)
-        .onGet(() => this.unit.inStandbyMode)
-        .onSet((value) => this.handleStandby(value));
-    }
-
-    this.refreshCharacteristics();
-  }
-
-  private refreshCharacteristics(): void {
-    const { Characteristic } = this.api.hap;
     this.service.updateCharacteristic(
       Characteristic.Active,
       this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE,
     );
     this.service.updateCharacteristic(
-      Characteristic.CurrentTemperature,
-      this.unit.roomTemperatureZone1 ?? 0,
-    );
-    this.service.updateCharacteristic(
       Characteristic.TargetHeaterCoolerState,
-      this.getTargetState(),
+      this.toHapTarget(isAtwCoolMode(this.unit.operationModeZone1) ? "cool" : "heat"),
     );
     this.service.updateCharacteristic(
       Characteristic.CurrentHeaterCoolerState,
-      this.getCurrentState(),
+      this.toHapActivity(getAtwActivity(this.unit)),
     );
-    this.service.updateCharacteristic(
-      Characteristic.HeatingThresholdTemperature,
-      this.unit.setTemperatureZone1 ?? 20,
+    this.pushTemperature(
+      this.service.getCharacteristic(Characteristic.CurrentTemperature),
+      this.unit.roomTemperatureZone1,
     );
-    this.service.updateCharacteristic(
-      Characteristic.CoolingThresholdTemperature,
-      this.unit.setTemperatureZone1 ?? 20,
+    this.pushTemperature(
+      this.service.getCharacteristic(Characteristic.HeatingThresholdTemperature),
+      this.unit.setTemperatureZone1,
+    );
+    this.pushTemperature(
+      this.service.getCharacteristic(Characteristic.CoolingThresholdTemperature),
+      this.unit.setTemperatureZone1,
     );
 
-    if (this.dhwService) {
-      this.dhwService.updateCharacteristic(
-        Characteristic.TargetTemperature,
-        this.unit.setTankWaterTemperature ?? 50,
+    if (this.hotWaterService) {
+      this.hotWaterService.updateCharacteristic(
+        Characteristic.CurrentHeatingCoolingState,
+        this.unit.operationStatus === "HotWater"
+          ? Characteristic.CurrentHeatingCoolingState.HEAT
+          : Characteristic.CurrentHeatingCoolingState.OFF,
       );
-      this.dhwService.updateCharacteristic(
-        Characteristic.CurrentTemperature,
-        this.unit.tankWaterTemperature ?? 0,
+      this.pushTemperature(
+        this.hotWaterService.getCharacteristic(Characteristic.CurrentTemperature),
+        this.unit.tankWaterTemperature,
+      );
+      this.pushTemperature(
+        this.hotWaterService.getCharacteristic(Characteristic.TargetTemperature),
+        this.unit.setTankWaterTemperature,
       );
     }
 
-    if (this.dhwPriorityService) {
-      this.dhwPriorityService.updateCharacteristic(
-        Characteristic.On,
-        this.unit.forcedHotWaterMode,
-      );
+    this.hotWaterPriorityService?.updateCharacteristic(
+      Characteristic.On,
+      this.unit.forcedHotWaterMode,
+    );
+    this.standbyService?.updateCharacteristic(Characteristic.On, this.unit.inStandbyMode);
+  }
+
+  protected planWrite(change: AtwChange): PlannedWrite<AtwUnit> {
+    const { id, capabilities } = this.unit;
+    const calls: Array<() => Promise<void>> = [];
+    const patch: Partial<AtwUnit> = {};
+
+    if (change.power !== undefined) {
+      const power = change.power;
+      calls.push(() => this.client.setAtwPower(id, power));
+      patch.power = power;
     }
 
+    const newMode = change.target
+      ? getAtwZoneModeForTarget(change.target, this.unit.operationModeZone1)
+      : null;
+    if (newMode !== null) {
+      calls.push(() => this.client.setAtwMode(id, newMode));
+      patch.operationModeZone1 = newMode;
+    }
+
+    const cooling = isAtwCoolMode(newMode ?? this.unit.operationModeZone1);
+    const setpoint = cooling ? change.coolingThreshold : change.heatingThreshold;
+    if (setpoint !== undefined) {
+      const temperature = normalizeSetpoint(
+        setpoint,
+        ATW_ZONE_RANGE,
+        cooling ? ATW_COOLING_STEP : getAtwHeatingStep(capabilities),
+      );
+      calls.push(() => this.client.setAtwZoneTemperature(id, temperature));
+      patch.setTemperatureZone1 = temperature;
+    }
+
+    if (change.tankTemperature !== undefined) {
+      const temperature = normalizeSetpoint(
+        change.tankTemperature,
+        ATW_TANK_RANGE,
+        getAtwHeatingStep(capabilities),
+      );
+      calls.push(() => this.client.setAtwTankTemperature(id, temperature));
+      patch.setTankWaterTemperature = temperature;
+    }
+
+    if (change.forcedHotWater !== undefined) {
+      const enabled = change.forcedHotWater;
+      calls.push(() => this.client.setAtwForcedHotWater(id, enabled));
+      patch.forcedHotWaterMode = enabled;
+    }
+
+    if (change.standby !== undefined) {
+      const standby = change.standby;
+      calls.push(() => this.client.setAtwStandby(id, standby));
+      patch.inStandbyMode = standby;
+    }
+
+    return { calls, patch };
+  }
+
+  private configureHeaterCooler(): void {
+    const { Characteristic } = this.api.hap;
+    const heatingStep = getAtwHeatingStep(this.unit.capabilities);
+
+    this.bind(this.service.getCharacteristic(Characteristic.Active), (value) => ({
+      power: value === Characteristic.Active.ACTIVE,
+    }));
+    this.bind(
+      this.service.getCharacteristic(Characteristic.TargetHeaterCoolerState).setProps({
+        validValues: this.allowedTargets.map((target) => this.toHapTarget(target)),
+      }),
+      (value) => ({ target: this.fromHapTarget(value) === "cool" ? "cool" : "heat" }),
+    );
+    this.bind(this.service.getCharacteristic(Characteristic.CurrentHeaterCoolerState));
+    this.bind(this.service.getCharacteristic(Characteristic.CurrentTemperature));
+    this.bind(
+      this.service.getCharacteristic(Characteristic.HeatingThresholdTemperature).setProps({
+        minValue: ATW_ZONE_RANGE.min,
+        maxValue: ATW_ZONE_RANGE.max,
+        minStep: heatingStep,
+      }),
+      (value) => ({ heatingThreshold: Number(value) }),
+    );
+    this.bind(
+      this.service.getCharacteristic(Characteristic.CoolingThresholdTemperature).setProps({
+        minValue: ATW_ZONE_RANGE.min,
+        maxValue: ATW_ZONE_RANGE.max,
+        minStep: ATW_COOLING_STEP,
+      }),
+      (value) => ({ coolingThreshold: Number(value) }),
+    );
+
+    const displayUnits = this.service.getCharacteristic(Characteristic.TemperatureDisplayUnits);
+    displayUnits.updateValue(Characteristic.TemperatureDisplayUnits.CELSIUS);
+    this.bind(displayUnits);
+  }
+
+  private configureHotWater(): void {
+    if (!this.hotWaterService) {
+      return;
+    }
+    const { Characteristic } = this.api.hap;
+    const service = this.hotWaterService;
+
+    this.bind(
+      service.getCharacteristic(Characteristic.TargetTemperature).setProps({
+        minValue: ATW_TANK_RANGE.min,
+        maxValue: ATW_TANK_RANGE.max,
+        minStep: getAtwHeatingStep(this.unit.capabilities),
+      }),
+      (value) => ({ tankTemperature: Number(value) }),
+    );
+    this.bind(service.getCharacteristic(Characteristic.CurrentTemperature));
+    this.bind(service.getCharacteristic(Characteristic.CurrentHeatingCoolingState));
+
+    const targetState = service
+      .getCharacteristic(Characteristic.TargetHeatingCoolingState)
+      .setProps({ validValues: [Characteristic.TargetHeatingCoolingState.HEAT] });
+    targetState.updateValue(Characteristic.TargetHeatingCoolingState.HEAT);
+    this.bind(targetState);
+
+    const displayUnits = service.getCharacteristic(Characteristic.TemperatureDisplayUnits);
+    displayUnits.updateValue(Characteristic.TemperatureDisplayUnits.CELSIUS);
+    this.bind(displayUnits);
+  }
+
+  private configureSwitches(): void {
+    const { Characteristic } = this.api.hap;
+    if (this.hotWaterPriorityService) {
+      this.bind(this.hotWaterPriorityService.getCharacteristic(Characteristic.On), (value) => ({
+        forcedHotWater: value === true,
+      }));
+    }
     if (this.standbyService) {
-      this.standbyService.updateCharacteristic(
-        Characteristic.On,
-        this.unit.inStandbyMode,
-      );
-    }
-  }
-
-  private getTargetState(): number {
-    const { Characteristic } = this.api.hap;
-    if (isAtwCoolMode(this.unit.operationModeZone1)) {
-      return Characteristic.TargetHeaterCoolerState.COOL;
-    }
-    return Characteristic.TargetHeaterCoolerState.HEAT;
-  }
-
-  private getCurrentState(): number {
-    const { Characteristic } = this.api.hap;
-    if (!this.unit.power) {
-      return Characteristic.CurrentHeaterCoolerState.INACTIVE;
-    }
-    if (this.unit.operationStatus === "Stop") {
-      return Characteristic.CurrentHeaterCoolerState.IDLE;
-    }
-    if (this.unit.operationStatus === "HotWater") {
-      return Characteristic.CurrentHeaterCoolerState.IDLE;
-    }
-    if (isAtwCoolMode(this.unit.operationStatus)) {
-      return Characteristic.CurrentHeaterCoolerState.COOLING;
-    }
-    return Characteristic.CurrentHeaterCoolerState.HEATING;
-  }
-
-  private async handleActive(value: CharacteristicValue): Promise<void> {
-    try {
-      const active = value === this.api.hap.Characteristic.Active.ACTIVE;
-      await this.client.setAtwPower(this.unit.id, active);
-    } catch (error) {
-      this.log.error("Failed to set ATW power: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleTargetState(value: CharacteristicValue): Promise<void> {
-    try {
-      const { Characteristic } = this.api.hap;
-      if (value === Characteristic.TargetHeaterCoolerState.COOL) {
-        if (!this.unit.capabilities.hasCoolingMode) {
-          this.log.warn("Cooling requested but unit reports no cooling mode.");
-          return;
-        }
-        await this.client.setAtwMode(this.unit.id, "CoolRoomTemperature");
-        return;
-      }
-
-      if (value === Characteristic.TargetHeaterCoolerState.HEAT) {
-        await this.client.setAtwMode(this.unit.id, "HeatRoomTemperature");
-        return;
-      }
-    } catch (error) {
-      this.log.error("Failed to set ATW mode: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleTargetTemperature(
-    value: CharacteristicValue,
-    mode: "heat" | "cool",
-  ): Promise<void> {
-    try {
-      const desired = Number(value);
-      if (!Number.isFinite(desired)) {
-        return;
-      }
-      const clamped = clamp(desired, 10, 30);
-      if (mode === "cool" && !this.unit.capabilities.hasCoolingMode) {
-        return;
-      }
-      await this.client.setAtwZoneTemperature(this.unit.id, clamped);
-    } catch (error) {
-      this.log.error("Failed to set ATW temperature: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleDhwTemperature(value: CharacteristicValue): Promise<void> {
-    try {
-      const desired = Number(value);
-      if (!Number.isFinite(desired)) {
-        return;
-      }
-      const clamped = clamp(desired, 40, 60);
-      await this.client.setAtwTankTemperature(this.unit.id, clamped);
-    } catch (error) {
-      this.log.error("Failed to set ATW DHW temperature: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleDhwPriority(value: CharacteristicValue): Promise<void> {
-    try {
-      await this.client.setAtwForcedHotWater(this.unit.id, value === true);
-    } catch (error) {
-      this.log.error("Failed to set ATW DHW priority: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleStandby(value: CharacteristicValue): Promise<void> {
-    try {
-      await this.client.setAtwStandby(this.unit.id, value === true);
-    } catch (error) {
-      this.log.error("Failed to set ATW standby: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      this.bind(this.standbyService.getCharacteristic(Characteristic.On), (value) => ({
+        standby: value === true,
+      }));
     }
   }
 }
