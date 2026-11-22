@@ -18,7 +18,8 @@
         "title": "Context Polling Interval (seconds)",
         "type": "integer",
         "default": 60,
-        "minimum": 30
+        "minimum": 30,
+        "maximum": 3600
       },
       "enableFan": {
         "title": "Enable Fan Service",
