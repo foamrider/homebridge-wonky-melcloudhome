@@ -148,6 +148,7 @@ export class MelCloudClient implements UnitControl, MelCloudSession {
   private readonly auth: MelCloudAuth;
   private readonly ataWrites: WriteCoalescer<AtaUpdatePayload>;
   private readonly atwWrites: WriteCoalescer<AtwUpdatePayload>;
+  private previousContextWarnings: ReadonlySet<string> = new Set();
 
   constructor(log: Logging, http: HttpClient, options: MelCloudClientOptions = {}) {
     this.log = log;
@@ -226,9 +227,13 @@ export class MelCloudClient implements UnitControl, MelCloudSession {
     });
 
     const { units, warnings } = parseUserContext(parseApiJson(response, "MELCloud Home context"));
+    // A malformed entry usually stays malformed, so only a problem the previous poll did not
+    // have is a warning; repeats go to debug instead of filling the log every poll.
     for (const warning of warnings) {
-      this.log.warn("MELCloud Home context: %s", warning);
+      const level = this.previousContextWarnings.has(warning) ? "debug" : "warn";
+      this.log[level]("MELCloud Home context: %s", warning);
     }
+    this.previousContextWarnings = new Set(warnings);
 
     return units;
   }

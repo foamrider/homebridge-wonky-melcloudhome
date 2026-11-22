@@ -289,6 +289,25 @@ describe("API responses", () => {
     );
     assert.equal(entries.filter((entry) => entry.level === "warn").length, 1);
   });
+
+  test("a skipped entry that stays skipped is a warning once, then debug", async () => {
+    const server = new FakeMelCloud();
+    server.context = { buildings: [{ airToAirUnits: [{ id: "unit-a" }, { id: "" }] }] };
+    const { client, entries } = await signedIn(server);
+    const contextLines = (level: string) =>
+      entries.filter((entry) => entry.level === level && entry.message.startsWith("MELCloud Home context"));
+
+    await client.fetchUnits();
+    await client.fetchUnits();
+    assert.equal(contextLines("warn").length, 1);
+    assert.equal(contextLines("debug").length, 1);
+
+    server.context = { buildings: [{ airToAirUnits: [{ id: "unit-a" }] }] };
+    await client.fetchUnits();
+    server.context = { buildings: [{ airToAirUnits: [{ id: "unit-a" }, { id: "" }] }] };
+    await client.fetchUnits();
+    assert.equal(contextLines("warn").length, 2, "a problem that comes back is reported again");
+  });
 });
 
 describe("control writes", () => {
