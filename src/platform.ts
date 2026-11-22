@@ -1,5 +1,6 @@
 import type {
   API,
+  Characteristic,
   DynamicPlatformPlugin,
   Logging,
   PlatformAccessory,
@@ -8,176 +9,364 @@ import type {
 
 import { PLATFORM_NAME, PLUGIN_NAME } from "./settings";
 import { parseConfig } from "./config";
-import type { MelCloudHomeConfig, MelCloudUnit, RefreshRequester } from "./types";
-import { createMelCloudClient, type MelCloudClient } from "./client/melcloud";
-import {
-  MelCloudAuthenticationError,
-  MelCloudRateLimitError,
-  MelCloudServiceUnavailableError,
-} from "./client/errors";
+import type {
+  AccessoryDeps,
+  AtaUnit,
+  AtwUnit,
+  MelCloudHomeConfig,
+  MelCloudSession,
+  MelCloudUnit,
+  UnitAccessoryHandler,
+  UnitControl,
+  UnitType,
+} from "./types";
+import { createMelCloudClient } from "./client/melcloud";
+import { PushListener, type PushListenerOptions } from "./client/push";
 import { AtaAccessory } from "./accessories/ata";
 import { AtwAccessory } from "./accessories/atw";
+import { Backoff, formatDuration } from "./backoff";
+import { RefreshScheduler } from "./refresh";
+
+const REFRESH_DEBOUNCE_MS = 2_000;
+const UNREACHABLE_AFTER_FAILURES = 2;
+const MISSING_UNIT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type MelCloudHomeClient = MelCloudSession & UnitControl;
+
+export type HandlerFactories = {
+  ata: (deps: AccessoryDeps<AtaUnit>) => UnitAccessoryHandler<AtaUnit>;
+  atw: (deps: AccessoryDeps<AtwUnit>) => UnitAccessoryHandler<AtwUnit>;
+};
+
+export type PushConnection = {
+  start(): void;
+  stop(): void;
+};
+
+/** Replacements for tests. Homebridge never passes these, so production uses the defaults. */
+export type PlatformOptions = {
+  createClient?: (log: Logging) => MelCloudHomeClient;
+  handlers?: HandlerFactories;
+  createPushListener?: (options: PushListenerOptions) => PushConnection;
+  random?: () => number;
+};
+
+type UnitHandlerEntry =
+  | { type: "ata"; handler: UnitAccessoryHandler<AtaUnit> }
+  | { type: "atw"; handler: UnitAccessoryHandler<AtwUnit> };
+
+type Runtime = {
+  client: MelCloudHomeClient;
+  config: MelCloudHomeConfig;
+  scheduler: RefreshScheduler;
+};
+
+const DEFAULT_HANDLERS: HandlerFactories = {
+  ata: (deps) => new AtaAccessory(deps),
+  atw: (deps) => new AtwAccessory(deps),
+};
+
+const describeError = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+const readMissingSince = (accessory: PlatformAccessory): number | undefined => {
+  const value: unknown = accessory.context.missingSince;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+};
 
 export class MelCloudHomePlatform implements DynamicPlatformPlugin {
-  private accessories: PlatformAccessory[] = [];
-  private readonly client?: MelCloudClient;
-  private readonly configData?: MelCloudHomeConfig;
-  private pollingHandle?: NodeJS.Timeout;
-  private accessoryMap = new Map<string, AtaAccessory | AtwAccessory>();
-  private readonly refreshRequester: RefreshRequester = { requestRefresh: () => undefined };
+  private readonly accessories = new Map<string, PlatformAccessory>();
+  private readonly handlers = new Map<string, UnitHandlerEntry>();
+  private readonly handlerFactories: HandlerFactories;
+  private readonly createPushListener: (options: PushListenerOptions) => PushConnection;
+  private readonly backoff: Backoff;
+  private loggedIn = false;
+  private reportedEmptyUnitList = false;
+  private push?: PushConnection;
 
   constructor(
     public readonly log: Logging,
     public readonly config: PlatformConfig,
     public readonly api: API,
+    options: PlatformOptions = {},
   ) {
-    if (!config) {
-      this.log.warn("No platform config found; skipping setup.");
+    this.handlerFactories = options.handlers ?? DEFAULT_HANDLERS;
+    this.createPushListener =
+      options.createPushListener ?? ((pushOptions) => new PushListener(pushOptions));
+    this.backoff = new Backoff(options.random);
+
+    const settings = parseConfig(this.log, this.config);
+    if (!settings) {
       return;
     }
 
-    this.configData = parseConfig(this.log, this.config);
-    this.client = createMelCloudClient(this.log);
+    const runtime: Runtime = {
+      client: (options.createClient ?? createMelCloudClient)(this.log),
+      config: settings,
+      scheduler: new RefreshScheduler({
+        intervalMs: settings.polling.pollingIntervalSeconds * 1000,
+        debounceMs: REFRESH_DEBOUNCE_MS,
+        refresh: () => this.refresh(runtime),
+        onSuccess: (previousFailures) => this.handleSuccess(previousFailures),
+        onFailure: (error, failures) => this.handleFailure(error, failures),
+      }),
+    };
 
-    this.log.info(
-      "%s (%s) platform initialized.",
-      PLUGIN_NAME,
-      PLATFORM_NAME,
-    );
+    this.log.info("%s (%s) platform initialized.", PLUGIN_NAME, PLATFORM_NAME);
 
     this.api.on("didFinishLaunching", () => {
-      this.log.info("Homebridge finished launching.");
-      void this.startPolling();
+      runtime.scheduler.start();
     });
 
     this.api.on("shutdown", () => {
-      if (this.pollingHandle) {
-        clearInterval(this.pollingHandle);
-      }
+      runtime.scheduler.stop();
+      this.push?.stop();
     });
   }
 
   configureAccessory(accessory: PlatformAccessory): void {
-    this.accessories.push(accessory);
+    this.accessories.set(accessory.UUID, accessory);
+    this.answerNoResponse(accessory);
   }
 
-  private async startPolling(): Promise<void> {
-    if (!this.client || !this.configData) {
+  private async refresh(runtime: Runtime): Promise<void> {
+    if (!this.loggedIn) {
+      await runtime.client.login(runtime.config.email, runtime.config.password);
+      if (runtime.scheduler.stopped) {
+        return;
+      }
+
+      this.loggedIn = true;
+      this.log.info("Logged in to MELCloud Home.");
+      this.startPush(runtime);
+    }
+
+    const fetchedAt = Date.now();
+    const units = await runtime.client.fetchUnits();
+    if (runtime.scheduler.stopped) {
       return;
     }
 
+    this.log.debug("Fetched %d MELCloud Home units.", units.length);
+    this.applyUnits(runtime, units, fetchedAt);
+  }
+
+  private startPush(runtime: Runtime): void {
     try {
-      await this.client.login(this.configData.email, this.configData.password);
-      await this.refreshDevices();
+      this.push = this.createPushListener({
+        log: this.log,
+        getHash: () => runtime.client.getWebSocketHash(),
+        onUnitChanged: () => runtime.scheduler.requestRefresh(),
+      });
+      this.push.start();
     } catch (error) {
-      this.log.error("Failed to start MELCloud polling: %s", error);
-      return;
-    }
-
-    const intervalMs = this.configData.polling.pollingIntervalSeconds * 1000;
-    this.pollingHandle = setInterval(() => {
-      void this.refreshDevices();
-    }, intervalMs);
-  }
-
-  private async refreshDevices(): Promise<void> {
-    if (!this.client || !this.configData) {
-      return;
-    }
-
-    try {
-      const fetchedAt = Date.now();
-      const units = await this.client.fetchUnits();
-      this.log.debug("Discovered %s MELCloud units.", units.length);
-      this.applyAccessoryChanges(units, fetchedAt);
-    } catch (error) {
-      if (error instanceof MelCloudAuthenticationError) {
-        this.log.error("MELCloud Home authentication failed: %s", error.message);
-        return;
-      }
-
-      if (error instanceof MelCloudRateLimitError) {
-        this.log.warn("MELCloud Home rate limit exceeded; keeping cached accessories.");
-        return;
-      }
-
-      if (error instanceof MelCloudServiceUnavailableError) {
-        this.log.error("MELCloud Home service unavailable: %s", error.message);
-        return;
-      }
-
-      this.log.error("Failed to refresh MELCloud devices: %s", error);
+      this.log.warn(
+        "MELCloud Home push updates could not start (%s); polling continues.",
+        describeError(error),
+      );
     }
   }
 
-  private applyAccessoryChanges(units: MelCloudUnit[], fetchedAt: number): void {
-    if (!this.client || !this.configData) {
+  private handleSuccess(previousFailures: number): void {
+    this.backoff.reset();
+    if (previousFailures > 0) {
+      this.log.info(
+        "MELCloud Home connection restored after %d failed attempt(s).",
+        previousFailures,
+      );
+    }
+  }
+
+  private handleFailure(error: unknown, failures: number): number {
+    const step = this.backoff.next(error);
+    const action = this.loggedIn ? "refresh" : "login";
+    const wait = formatDuration(step.delayMs);
+
+    if (step.attempt > 1) {
+      this.log.debug(
+        "MELCloud Home %s failed again (%d in a row): %s Retrying in %s.",
+        action,
+        failures,
+        describeError(error),
+        wait,
+      );
+    } else if (step.kind === "credentials") {
+      this.log.error(
+        "MELCloud Home rejected the login; check email and password in the plugin settings. " +
+          "Retrying in %s.",
+        wait,
+      );
+    } else {
+      this.log.warn(
+        "MELCloud Home %s failed: %s Retrying in %s.",
+        action,
+        describeError(error),
+        wait,
+      );
+    }
+
+    if (failures === UNREACHABLE_AFTER_FAILURES && this.handlers.size > 0) {
+      this.log.warn(
+        "MELCloud Home failed %d times in a row; accessories show No Response until it recovers.",
+        failures,
+      );
+      for (const { handler } of this.handlers.values()) {
+        handler.setReachable(false);
+      }
+    }
+
+    return step.delayMs;
+  }
+
+  private applyUnits(runtime: Runtime, units: MelCloudUnit[], fetchedAt: number): void {
+    if (units.length === 0) {
+      if (this.accessories.size > 0) {
+        const level = this.reportedEmptyUnitList ? "debug" : "warn";
+        this.log[level](
+          "MELCloud Home returned no units; keeping %d cached accessories.",
+          this.accessories.size,
+        );
+      }
+      this.reportedEmptyUnitList = true;
       return;
     }
 
-    const existing = new Map(
-      this.accessories.map((accessory) => [accessory.UUID, accessory]),
-    );
-
+    this.reportedEmptyUnitList = false;
+    const present = new Set<string>();
     for (const unit of units) {
       const uuid = this.api.hap.uuid.generate(unit.id);
-      const existingAccessory = existing.get(uuid);
-      if (existingAccessory) {
-        const handler = this.accessoryMap.get(uuid);
-        if (handler) {
-          if (unit.type === "ata" && handler instanceof AtaAccessory) {
-            handler.update(unit, fetchedAt);
-          } else if (unit.type === "atw" && handler instanceof AtwAccessory) {
-            handler.update(unit, fetchedAt);
-          }
-        } else {
-          this.registerAccessory(existingAccessory, unit, this.client, this.configData);
-        }
-        existing.delete(uuid);
+      if (present.has(uuid)) {
+        this.log.debug("Ignoring duplicate MELCloud Home unit %s.", unit.id);
         continue;
       }
 
-      this.log.info("Registering new unit: %s", unit.name);
-      const accessory = new this.api.platformAccessory(unit.name, uuid);
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-      this.accessories.push(accessory);
-      this.registerAccessory(accessory, unit, this.client, this.configData);
+      present.add(uuid);
+      this.applyUnit(runtime, uuid, unit, fetchedAt);
     }
 
-    if (units.length > 0) {
-      for (const accessory of existing.values()) {
-        this.log.info("Removing unit: %s", accessory.displayName);
-        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-        this.accessories = this.accessories.filter(
-          (item) => item.UUID !== accessory.UUID,
-        );
-        this.accessoryMap.delete(accessory.UUID);
+    for (const [uuid, accessory] of this.accessories) {
+      if (!present.has(uuid)) {
+        this.handleMissingUnit(uuid, accessory, fetchedAt);
       }
-    } else if (this.accessories.length > 0) {
-      this.log.warn("API returned no units; keeping %s cached accessories.", this.accessories.length);
     }
   }
 
-  private registerAccessory(
-    accessory: PlatformAccessory,
-    unit: MelCloudUnit,
-    client: MelCloudClient,
-    config: MelCloudHomeConfig,
-  ): void {
+  private applyUnit(runtime: Runtime, uuid: string, unit: MelCloudUnit, fetchedAt: number): void {
+    let accessory = this.accessories.get(uuid);
+    const knownType = accessory ? this.knownTypeOf(uuid, accessory) : undefined;
+    if (accessory && knownType !== undefined && knownType !== unit.type) {
+      this.log.info("%s changed type to %s; replacing its accessory.", unit.name, unit.type);
+      this.removeAccessory(uuid, accessory);
+      accessory = undefined;
+    }
+
+    if (!accessory) {
+      this.log.info("Adding MELCloud Home unit %s.", unit.name);
+      accessory = new this.api.platformAccessory(unit.name, uuid);
+      this.createHandler(runtime, accessory, unit);
+      this.accessories.set(uuid, accessory);
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+    } else if (!this.handlers.has(uuid)) {
+      this.clearNoResponse(accessory);
+      this.createHandler(runtime, accessory, unit);
+    }
+
+    if (readMissingSince(accessory) !== undefined) {
+      this.log.info("%s is back in MELCloud Home.", unit.name);
+      delete accessory.context.missingSince;
+      this.api.updatePlatformAccessories([accessory]);
+    }
+
+    const entry = this.handlers.get(uuid);
+    if (entry?.type === "ata" && unit.type === "ata") {
+      entry.handler.update(unit, fetchedAt);
+      entry.handler.setReachable(true);
+    } else if (entry?.type === "atw" && unit.type === "atw") {
+      entry.handler.update(unit, fetchedAt);
+      entry.handler.setReachable(true);
+    }
+  }
+
+  /** The type of the handler, or for a cached accessory without one, the type it was created for. */
+  private knownTypeOf(uuid: string, accessory: PlatformAccessory): UnitType | undefined {
+    const entry = this.handlers.get(uuid);
+    if (entry) {
+      return entry.type;
+    }
+
+    const cachedType: unknown = accessory.context.type;
+    return cachedType === "ata" || cachedType === "atw" ? cachedType : undefined;
+  }
+
+  private createHandler(runtime: Runtime, accessory: PlatformAccessory, unit: MelCloudUnit): void {
     const deps = {
       log: this.log,
       api: this.api,
       accessory,
-      client,
-      config,
-      refresh: this.refreshRequester,
+      client: runtime.client,
+      config: runtime.config,
+      refresh: runtime.scheduler,
     };
 
-    if (unit.type === "ata") {
-      this.accessoryMap.set(accessory.UUID, new AtaAccessory({ ...deps, unit }));
+    const entry: UnitHandlerEntry =
+      unit.type === "ata"
+        ? { type: "ata", handler: this.handlerFactories.ata({ ...deps, unit }) }
+        : { type: "atw", handler: this.handlerFactories.atw({ ...deps, unit }) };
+    this.handlers.set(accessory.UUID, entry);
+  }
+
+  private handleMissingUnit(uuid: string, accessory: PlatformAccessory, fetchedAt: number): void {
+    const missingSince = readMissingSince(accessory);
+    if (missingSince === undefined) {
+      this.log.warn(
+        "%s is missing from MELCloud Home; it is removed if it stays missing for 7 days.",
+        accessory.displayName,
+      );
+      accessory.context.missingSince = fetchedAt;
+      this.api.updatePlatformAccessories([accessory]);
+    } else if (fetchedAt - missingSince >= MISSING_UNIT_GRACE_MS) {
+      this.log.info(
+        "Removing %s: missing from MELCloud Home for 7 days.",
+        accessory.displayName,
+      );
+      this.removeAccessory(uuid, accessory);
       return;
     }
 
-    this.accessoryMap.set(accessory.UUID, new AtwAccessory({ ...deps, unit }));
+    this.handlers.get(uuid)?.handler.setReachable(false);
+  }
+
+  private removeAccessory(uuid: string, accessory: PlatformAccessory): void {
+    this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+    this.accessories.delete(uuid);
+    this.handlers.delete(uuid);
+  }
+
+  /**
+   * Cached accessories exist before any unit data. Without handlers HomeKit would read stale
+   * values and see writes succeed, so they answer "No Response" until their real handler exists.
+   */
+  private answerNoResponse(accessory: PlatformAccessory): void {
+    const { HAPStatus, HapStatusError } = this.api.hap;
+    const noResponse = (): never => {
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    };
+
+    for (const characteristic of this.unitCharacteristics(accessory)) {
+      characteristic.onGet(noResponse).onSet(noResponse);
+    }
+  }
+
+  private clearNoResponse(accessory: PlatformAccessory): void {
+    for (const characteristic of this.unitCharacteristics(accessory)) {
+      characteristic.removeOnGet().removeOnSet();
+    }
+  }
+
+  private unitCharacteristics(accessory: PlatformAccessory): Characteristic[] {
+    const informationUuid = this.api.hap.Service.AccessoryInformation.UUID;
+    return accessory.services
+      .filter((service) => service.UUID !== informationUuid)
+      .flatMap((service) => service.characteristics);
   }
 }
