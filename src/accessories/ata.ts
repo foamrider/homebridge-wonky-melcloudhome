@@ -1,384 +1,305 @@
-import type {
-  API,
-  CharacteristicValue,
-  Logging,
-  PlatformAccessory,
-  Service,
-} from "homebridge";
+import type { Service } from "homebridge";
 
+import type { AccessoryDeps, AtaFanSpeed, AtaOperationMode, AtaUnit } from "../types";
 import {
-  ATA_FAN_SPEEDS,
-  ATA_OPERATION_MODES,
-  type AccessoryDeps,
-  type AtaOperationMode,
-  type AtaUnit,
-  type MelCloudHomeConfig,
-  type UnitAccessoryHandler,
-  type UnitControl,
-} from "../types";
-import { getAtaTemperatureRange } from "../utils/mapping";
+  getAtaAllowedTargets,
+  getAtaCoolingThresholdRange,
+  getAtaHeatingThresholdRange,
+  getAtaModeForTarget,
+  getAtaTarget,
+  getAtaTemperatureRange,
+  getAtaTemperatureStep,
+  getAutoSetpoint,
+  getFanSpeedForPercent,
+  getFanSpeedPercent,
+  getNumberedFanSpeeds,
+  inferAtaActivity,
+  normalizeSetpoint,
+  toHapName,
+  type HeaterCoolerTarget,
+} from "../utils/mapping";
+import { UnitAccessory, type PlannedWrite } from "./shared";
 
-const clamp = (value: number, min: number, max: number): number =>
-  Math.min(max, Math.max(min, value));
+/** The unit changes that one batch of HomeKit writes asks for. */
+type AtaChange = {
+  power?: boolean;
+  target?: HeaterCoolerTarget;
+  heatingThreshold?: number;
+  coolingThreshold?: number;
+  /** A numbered speed from RotationSpeed. */
+  fanSpeed?: AtaFanSpeed;
+  fanMode?: "auto" | "manual";
+  swing?: boolean;
+  standby?: boolean;
+};
 
-export class AtaAccessory implements UnitAccessoryHandler<AtaUnit> {
-  private readonly log: Logging;
-  private readonly accessory: PlatformAccessory;
-  private readonly api: API;
-  private readonly client: UnitControl;
-  private readonly config: MelCloudHomeConfig;
+export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   private readonly service: Service;
-  private fanService?: Service;
-  private standbyService?: Service;
-  private unit: AtaUnit;
-  private lastWriteCompletedAt = 0;
+  private readonly fanService?: Service;
+  private readonly swingEnabled: boolean;
+  private readonly standbyService?: Service;
+  private readonly allowedTargets: HeaterCoolerTarget[];
+  private readonly fanSpeeds: AtaFanSpeed[];
+  /** The last numbered speed, shown and resumed while the fan is in Auto. */
+  private lastManualSpeed: AtaFanSpeed | undefined;
 
   constructor(deps: AccessoryDeps<AtaUnit>) {
-    const { log, accessory, api, client, config, unit } = deps;
-    this.log = log;
-    this.accessory = accessory;
-    this.api = api;
-    this.client = client;
-    this.config = config;
-    this.unit = unit;
+    super(deps, "Air-to-Air");
+    const { Service } = this.api.hap;
+    const { capabilities } = this.unit;
 
-    this.accessory.context.unitId = unit.id;
-    this.accessory.context.type = "ata";
+    this.allowedTargets = getAtaAllowedTargets(capabilities);
+    this.fanSpeeds = getNumberedFanSpeeds(capabilities.numberOfFanSpeeds);
+    this.swingEnabled =
+      this.config.enableSwing && (capabilities.hasSwing || capabilities.hasAirDirection);
 
     this.service =
-      accessory.getService(api.hap.Service.HeaterCooler) ??
-      accessory.addService(api.hap.Service.HeaterCooler);
-    this.service.setCharacteristic(api.hap.Characteristic.Name, unit.name);
+      this.accessory.getService(Service.HeaterCooler) ??
+      this.accessory.addService(Service.HeaterCooler);
+    this.service.setCharacteristic(
+      this.api.hap.Characteristic.Name,
+      toHapName(this.unit.name, "Air Conditioner"),
+    );
 
-    if (config.enableFan && unit.capabilities.numberOfFanSpeeds > 0) {
-      this.fanService =
-        accessory.getService(api.hap.Service.Fanv2) ??
-        accessory.addService(api.hap.Service.Fanv2, `${unit.name} Fan`);
-      this.fanService.setCharacteristic(api.hap.Characteristic.Name, `${unit.name} Fan`);
+    if (this.config.enableFan && this.fanSpeeds.length > 0) {
+      this.fanService = this.secondaryService(Service.Fanv2, "fan", `${this.unit.name} Fan`, "Fan");
     }
-
-    if (config.enableStandby && unit.capabilities.hasStandby) {
-      this.standbyService =
-        accessory.getService("Standby") ??
-        accessory.addService(api.hap.Service.Switch, "Standby", "standby");
-      this.standbyService.setCharacteristic(api.hap.Characteristic.Name, `${unit.name} Standby`);
+    if (this.config.enableStandby && capabilities.hasStandby) {
+      this.standbyService = this.secondaryService(
+        Service.Switch,
+        "standby",
+        `${this.unit.name} Standby`,
+        "Standby",
+      );
     }
+    this.removeServicesExcept([this.service, this.fanService, this.standbyService]);
 
-    this.configureCharacteristics();
-  }
-
-  update(unit: AtaUnit, fetchedAt: number): void {
-    if (fetchedAt < this.lastWriteCompletedAt) {
-      return;
-    }
-
-    this.unit = unit;
+    this.configureHeaterCooler();
+    this.configureFan();
+    this.configureStandby();
     this.refreshCharacteristics();
   }
 
-  setReachable(): void {}
-
-  private configureCharacteristics(): void {
+  protected refreshCharacteristics(): void {
     const { Characteristic } = this.api.hap;
+    this.rememberManualSpeed();
+    const active = this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE;
 
-    this.service
-      .getCharacteristic(Characteristic.Active)
-      .onGet(() => (this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE))
-      .onSet((value) => this.handleActive(value));
-
-    this.service
-      .getCharacteristic(Characteristic.CurrentTemperature)
-      .onGet(() => this.unit.roomTemperature ?? 0);
-
-    this.service
-      .getCharacteristic(Characteristic.TargetHeaterCoolerState)
-      .onGet(() => this.getTargetState())
-      .onSet((value) => this.handleTargetState(value));
-
-    this.service
-      .getCharacteristic(Characteristic.CurrentHeaterCoolerState)
-      .onGet(() => this.getCurrentState());
-
-    this.service
-      .getCharacteristic(Characteristic.HeatingThresholdTemperature)
-      .onGet(() => this.unit.setTemperature ?? 20)
-      .onSet((value) => this.handleTargetTemperature(value));
-
-    this.service
-      .getCharacteristic(Characteristic.CoolingThresholdTemperature)
-      .onGet(() => this.unit.setTemperature ?? 24)
-      .onSet((value) => this.handleTargetTemperature(value));
-
-    this.service
-      .getCharacteristic(Characteristic.TemperatureDisplayUnits)
-      .onGet(() => Characteristic.TemperatureDisplayUnits.CELSIUS);
-
-    if (this.fanService) {
-      this.fanService
-        .getCharacteristic(Characteristic.Active)
-        .onGet(() => (this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE))
-        .onSet((value) => this.handleFanActive(value));
-
-      this.fanService
-        .getCharacteristic(Characteristic.TargetFanState)
-        .onGet(() => this.getTargetFanState())
-        .onSet((value) => this.handleTargetFanState(value));
-
-      this.fanService
-        .getCharacteristic(Characteristic.RotationSpeed)
-        .setProps({ minValue: 0, maxValue: 100, minStep: 1 })
-        .onGet(() => this.getRotationSpeed())
-        .onSet((value) => this.handleRotationSpeed(value));
-
-      if (this.config.enableSwing) {
-        this.fanService
-          .getCharacteristic(Characteristic.SwingMode)
-          .onGet(() => this.getSwingMode())
-          .onSet((value) => this.handleSwingMode(value));
-      }
-    }
-
-    if (this.standbyService) {
-      this.standbyService
-        .getCharacteristic(Characteristic.On)
-        .onGet(() => this.unit.inStandbyMode)
-        .onSet((value) => this.handleStandby(value));
-    }
-
-    this.refreshCharacteristics();
-  }
-
-  private refreshCharacteristics(): void {
-    const { Characteristic } = this.api.hap;
-    const state = this.getTargetState();
-
+    this.service.updateCharacteristic(Characteristic.Active, active);
     this.service.updateCharacteristic(
-      Characteristic.Active,
-      this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE,
+      Characteristic.TargetHeaterCoolerState,
+      this.toHapTarget(getAtaTarget(this.unit.operationMode, this.allowedTargets)),
     );
-    this.service.updateCharacteristic(
-      Characteristic.CurrentTemperature,
-      this.unit.roomTemperature ?? 0,
-    );
-    this.service.updateCharacteristic(Characteristic.TargetHeaterCoolerState, state);
     this.service.updateCharacteristic(
       Characteristic.CurrentHeaterCoolerState,
-      this.getCurrentState(),
+      this.toHapActivity(inferAtaActivity(this.unit)),
     );
-    this.service.updateCharacteristic(
-      Characteristic.HeatingThresholdTemperature,
-      this.unit.setTemperature ?? 20,
+    this.pushTemperature(
+      this.service.getCharacteristic(Characteristic.CurrentTemperature),
+      this.unit.roomTemperature,
     );
-    this.service.updateCharacteristic(
-      Characteristic.CoolingThresholdTemperature,
-      this.unit.setTemperature ?? 24,
+    this.pushTemperature(
+      this.service.getCharacteristic(Characteristic.HeatingThresholdTemperature),
+      this.unit.setTemperature,
+    );
+    this.pushTemperature(
+      this.service.getCharacteristic(Characteristic.CoolingThresholdTemperature),
+      this.unit.setTemperature,
     );
 
     if (this.fanService) {
-      this.fanService.updateCharacteristic(
-        Characteristic.Active,
-        this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE,
-      );
+      const isAuto = this.unit.setFanSpeed === "Auto" && this.unit.capabilities.hasAutomaticFanSpeed;
+      this.fanService.updateCharacteristic(Characteristic.Active, active);
       this.fanService.updateCharacteristic(
         Characteristic.TargetFanState,
-        this.getTargetFanState(),
+        isAuto ? Characteristic.TargetFanState.AUTO : Characteristic.TargetFanState.MANUAL,
       );
-      this.fanService.updateCharacteristic(
-        Characteristic.RotationSpeed,
-        this.getRotationSpeed(),
-      );
-      if (this.config.enableSwing) {
+      const percent = getFanSpeedPercent(this.lastManualSpeed ?? null, this.fanSpeeds);
+      if (percent !== null) {
+        this.fanService.updateCharacteristic(Characteristic.RotationSpeed, percent);
+      }
+      if (this.swingEnabled) {
         this.fanService.updateCharacteristic(
           Characteristic.SwingMode,
-          this.getSwingMode(),
+          this.unit.vaneVerticalDirection === "Swing"
+            ? Characteristic.SwingMode.SWING_ENABLED
+            : Characteristic.SwingMode.SWING_DISABLED,
         );
       }
     }
 
+    this.standbyService?.updateCharacteristic(Characteristic.On, this.unit.inStandbyMode);
+  }
+
+  protected planWrite(change: AtaChange): PlannedWrite<AtaUnit> {
+    const { id, capabilities } = this.unit;
+    const calls: Array<() => Promise<void>> = [];
+    const patch: Partial<AtaUnit> = {};
+
+    const mode = change.target ? getAtaModeForTarget(change.target) : this.unit.operationMode;
+    // A numbered speed while the unit is off powers it on, in the same request as the speed.
+    const power = change.power ?? (change.fanSpeed && !this.unit.power ? true : undefined);
+
+    if (power === true) {
+      // A power-on without the mode can fault multi-split outdoor units.
+      calls.push(() => this.client.setAtaPower(id, true, mode ?? undefined));
+      patch.power = true;
+    } else if (power === false) {
+      calls.push(() => this.client.setAtaPower(id, false));
+      patch.power = false;
+    }
+    if (mode !== null && mode !== this.unit.operationMode) {
+      if (power !== true) {
+        calls.push(() => this.client.setAtaMode(id, mode));
+      }
+      patch.operationMode = mode;
+    }
+
+    const setpoint = this.requestedSetpoint(change, mode);
+    if (setpoint !== undefined) {
+      const temperature = normalizeSetpoint(
+        setpoint,
+        getAtaTemperatureRange(mode, capabilities),
+        getAtaTemperatureStep(capabilities),
+      );
+      calls.push(() => this.client.setAtaTemperature(id, temperature));
+      patch.setTemperature = temperature;
+    }
+
+    const fanSpeed = this.requestedFanSpeed(change);
+    if (fanSpeed !== undefined) {
+      calls.push(() => this.client.setAtaFanSpeed(id, fanSpeed));
+      patch.setFanSpeed = fanSpeed;
+    }
+
+    if (change.swing !== undefined) {
+      const direction = change.swing ? "Swing" : "Auto";
+      calls.push(() => this.client.setAtaVaneVertical(id, direction));
+      patch.vaneVerticalDirection = direction;
+    }
+
+    if (change.standby !== undefined) {
+      const standby = change.standby;
+      calls.push(() => this.client.setAtaStandby(id, standby));
+      patch.inStandbyMode = standby;
+    }
+
+    return { calls, patch };
+  }
+
+  private configureHeaterCooler(): void {
+    const { Characteristic } = this.api.hap;
+    const { capabilities } = this.unit;
+    const step = getAtaTemperatureStep(capabilities);
+    const heatingRange = getAtaHeatingThresholdRange(capabilities);
+    const coolingRange = getAtaCoolingThresholdRange(capabilities);
+
+    this.bind(this.service.getCharacteristic(Characteristic.Active), (value) => ({
+      power: value === Characteristic.Active.ACTIVE,
+    }));
+    this.bind(
+      this.service
+        .getCharacteristic(Characteristic.TargetHeaterCoolerState)
+        .setProps({ validValues: this.allowedTargets.map((target) => this.toHapTarget(target)) }),
+      (value) => ({ target: this.fromHapTarget(value) }),
+    );
+    this.bind(this.service.getCharacteristic(Characteristic.CurrentHeaterCoolerState));
+    this.bind(this.service.getCharacteristic(Characteristic.CurrentTemperature));
+    this.bind(
+      this.service
+        .getCharacteristic(Characteristic.HeatingThresholdTemperature)
+        .setProps({ minValue: heatingRange.min, maxValue: heatingRange.max, minStep: step }),
+      (value) => ({ heatingThreshold: Number(value) }),
+    );
+    this.bind(
+      this.service
+        .getCharacteristic(Characteristic.CoolingThresholdTemperature)
+        .setProps({ minValue: coolingRange.min, maxValue: coolingRange.max, minStep: step }),
+      (value) => ({ coolingThreshold: Number(value) }),
+    );
+
+    const displayUnits = this.service.getCharacteristic(Characteristic.TemperatureDisplayUnits);
+    displayUnits.updateValue(Characteristic.TemperatureDisplayUnits.CELSIUS);
+    this.bind(displayUnits);
+  }
+
+  private configureFan(): void {
+    if (!this.fanService) {
+      return;
+    }
+    const { Characteristic } = this.api.hap;
+    const fanService = this.fanService;
+
+    this.bind(fanService.getCharacteristic(Characteristic.Active), (value) => ({
+      power: value === Characteristic.Active.ACTIVE,
+    }));
+    this.bind(
+      fanService.getCharacteristic(Characteristic.TargetFanState).setProps({
+        validValues: this.unit.capabilities.hasAutomaticFanSpeed
+          ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
+          : [Characteristic.TargetFanState.MANUAL],
+      }),
+      (value) => ({ fanMode: value === Characteristic.TargetFanState.AUTO ? "auto" : "manual" }),
+    );
+    this.bind(
+      fanService
+        .getCharacteristic(Characteristic.RotationSpeed)
+        .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
+      (value) => {
+        const percent = Number(value);
+        return percent > 0
+          ? { fanSpeed: getFanSpeedForPercent(percent, this.fanSpeeds) }
+          : { power: false };
+      },
+    );
+
+    if (this.swingEnabled) {
+      this.bind(fanService.getCharacteristic(Characteristic.SwingMode), (value) => ({
+        swing: value === Characteristic.SwingMode.SWING_ENABLED,
+      }));
+    } else if (fanService.testCharacteristic(Characteristic.SwingMode)) {
+      fanService.removeCharacteristic(fanService.getCharacteristic(Characteristic.SwingMode));
+    }
+  }
+
+  private configureStandby(): void {
     if (this.standbyService) {
-      this.standbyService.updateCharacteristic(
-        Characteristic.On,
-        this.unit.inStandbyMode,
-      );
+      this.bind(this.standbyService.getCharacteristic(this.api.hap.Characteristic.On), (value) => ({
+        standby: value === true,
+      }));
     }
   }
 
-  private getTargetState(): number {
-    const { Characteristic } = this.api.hap;
-    switch (this.unit.operationMode) {
+  private requestedSetpoint(change: AtaChange, mode: AtaOperationMode | null): number | undefined {
+    switch (mode) {
       case "Heat":
-        return Characteristic.TargetHeaterCoolerState.HEAT;
+        return change.heatingThreshold;
       case "Cool":
-        return Characteristic.TargetHeaterCoolerState.COOL;
-      case "Automatic":
-        return Characteristic.TargetHeaterCoolerState.AUTO;
       case "Dry":
-        return Characteristic.TargetHeaterCoolerState.COOL;
-      case "Fan":
-        return Characteristic.TargetHeaterCoolerState.AUTO;
+        return change.coolingThreshold;
       default:
-        return Characteristic.TargetHeaterCoolerState.AUTO;
+        return getAutoSetpoint(change.heatingThreshold, change.coolingThreshold);
     }
   }
 
-  private getCurrentState(): number {
-    const { Characteristic } = this.api.hap;
-    if (!this.unit.power) {
-      return Characteristic.CurrentHeaterCoolerState.INACTIVE;
+  private requestedFanSpeed(change: AtaChange): AtaFanSpeed | undefined {
+    if (change.fanMode === "auto") {
+      return "Auto";
     }
-
-    const target = this.getTargetState();
-    if (target === Characteristic.TargetHeaterCoolerState.HEAT) {
-      return Characteristic.CurrentHeaterCoolerState.HEATING;
+    if (change.fanSpeed) {
+      return change.fanSpeed;
     }
-    if (target === Characteristic.TargetHeaterCoolerState.COOL) {
-      return Characteristic.CurrentHeaterCoolerState.COOLING;
+    const isManual = this.fanSpeeds.some((speed) => speed === this.unit.setFanSpeed);
+    if (change.fanMode === "manual" && !isManual) {
+      return this.lastManualSpeed ?? this.fanSpeeds[Math.ceil(this.fanSpeeds.length / 2) - 1];
     }
-
-    return Characteristic.CurrentHeaterCoolerState.IDLE;
+    return undefined;
   }
 
-  private getTargetFanState(): number {
-    const { Characteristic } = this.api.hap;
-    return this.unit.setFanSpeed === "Auto"
-      ? Characteristic.TargetFanState.AUTO
-      : Characteristic.TargetFanState.MANUAL;
-  }
-
-  private getRotationSpeed(): number {
-    const speed = this.unit.setFanSpeed ?? "Auto";
-    if (speed === "Auto") {
-      return 0;
-    }
-    const index = ATA_FAN_SPEEDS.indexOf(speed);
-    if (index <= 0) {
-      return 0;
-    }
-    return Math.round((index / (ATA_FAN_SPEEDS.length - 1)) * 100);
-  }
-
-  private getSwingMode(): number {
-    const { Characteristic } = this.api.hap;
-    return this.unit.vaneVerticalDirection === "Swing"
-      ? Characteristic.SwingMode.SWING_ENABLED
-      : Characteristic.SwingMode.SWING_DISABLED;
-  }
-
-  private async handleActive(value: CharacteristicValue): Promise<void> {
-    try {
-      const active = value === this.api.hap.Characteristic.Active.ACTIVE;
-      await this.client.setAtaPower(this.unit.id, active);
-    } catch (error) {
-      this.log.error("Failed to set ATA power: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleTargetState(value: CharacteristicValue): Promise<void> {
-    try {
-      const { Characteristic } = this.api.hap;
-      let mode: AtaOperationMode = "Automatic";
-      if (value === Characteristic.TargetHeaterCoolerState.HEAT) {
-        mode = "Heat";
-      } else if (value === Characteristic.TargetHeaterCoolerState.COOL) {
-        mode = "Cool";
-      } else if (value === Characteristic.TargetHeaterCoolerState.AUTO) {
-        mode = "Automatic";
-      }
-
-      if (!ATA_OPERATION_MODES.includes(mode)) {
-        this.log.warn("Unsupported ATA mode requested: %s", mode);
-        return;
-      }
-      await this.client.setAtaMode(this.unit.id, mode);
-    } catch (error) {
-      this.log.error("Failed to set ATA mode: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleTargetTemperature(value: CharacteristicValue): Promise<void> {
-    try {
-      const desired = Number(value);
-      if (!Number.isFinite(desired)) {
-        return;
-      }
-      const range = getAtaTemperatureRange(this.unit.operationMode, this.unit.capabilities);
-      const clamped = clamp(desired, range.min, range.max);
-      await this.client.setAtaTemperature(this.unit.id, clamped);
-    } catch (error) {
-      this.log.error("Failed to set ATA temperature: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleFanActive(value: CharacteristicValue): Promise<void> {
-    try {
-      // Fan Active mirrors unit power; setting fan to inactive should not power off the unit.
-      if (value === this.api.hap.Characteristic.Active.INACTIVE) {
-        await this.client.setAtaFanSpeed(this.unit.id, "Auto");
-      }
-    } catch (error) {
-      this.log.error("Failed to set ATA fan active: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleTargetFanState(value: CharacteristicValue): Promise<void> {
-    try {
-      const { Characteristic } = this.api.hap;
-      if (value === Characteristic.TargetFanState.AUTO) {
-        await this.client.setAtaFanSpeed(this.unit.id, "Auto");
-        return;
-      }
-      if (!this.unit.setFanSpeed || this.unit.setFanSpeed === "Auto") {
-        await this.client.setAtaFanSpeed(this.unit.id, "One");
-      }
-    } catch (error) {
-      this.log.error("Failed to set ATA fan state: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleRotationSpeed(value: CharacteristicValue): Promise<void> {
-    try {
-      const speed = Number(value);
-      if (!Number.isFinite(speed)) {
-        return;
-      }
-      if (speed <= 0) {
-        await this.client.setAtaFanSpeed(this.unit.id, "Auto");
-        return;
-      }
-      const index = Math.min(
-        ATA_FAN_SPEEDS.length - 1,
-        Math.max(1, Math.round((speed / 100) * (ATA_FAN_SPEEDS.length - 1))),
-      );
-      await this.client.setAtaFanSpeed(this.unit.id, ATA_FAN_SPEEDS[index] ?? "Auto");
-    } catch (error) {
-      this.log.error("Failed to set ATA fan speed: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleSwingMode(value: CharacteristicValue): Promise<void> {
-    try {
-      const { Characteristic } = this.api.hap;
-      const direction =
-        value === Characteristic.SwingMode.SWING_ENABLED ? "Swing" : "Auto";
-      await this.client.setAtaVaneVertical(this.unit.id, direction);
-    } catch (error) {
-      this.log.error("Failed to set ATA swing mode: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-  }
-
-  private async handleStandby(value: CharacteristicValue): Promise<void> {
-    try {
-      await this.client.setAtaStandby(this.unit.id, value === true);
-    } catch (error) {
-      this.log.error("Failed to set ATA standby: %s", error);
-      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  private rememberManualSpeed(): void {
+    const speed = this.unit.setFanSpeed;
+    if (speed !== null && this.fanSpeeds.includes(speed)) {
+      this.lastManualSpeed = speed;
     }
   }
 }
