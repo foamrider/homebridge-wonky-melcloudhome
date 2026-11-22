@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 
 import { createFakeSocketFactory } from "../testing/fake-websocket";
 import { createTestLog } from "../testing/logging";
-import { MAX_FRAME_BYTES, PushListener, type PushListenerOptions } from "./push";
+import { MAX_FRAME_BYTES, MAX_SESSION_MS, PushListener, type PushListenerOptions } from "./push";
 
 const HASH = "secret+hash/value=";
 
@@ -238,6 +238,45 @@ test("backoff resets only after a session that stayed open for 60 s", async (t) 
   t.mock.timers.tick(60_000);
   lastSocket().serverClose(1001);
   await expectNextSocketAfter(5_000);
+});
+
+test("a session that outlives the server's 2 hour limit is replaced", async (t) => {
+  const { listener, sockets, lastSocket } = setup(t);
+  listener.start();
+  await flush();
+  const socket = lastSocket();
+  socket.open();
+
+  t.mock.timers.tick(MAX_SESSION_MS - 1);
+  await flush();
+  assert.equal(socket.closeCalls, 0, "a live session is left alone");
+
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(socket.closeCalls, 1);
+
+  t.mock.timers.tick(5_000);
+  await flush();
+  assert.equal(sockets.length, 2, "a long session counts as stable, so the backoff restarts at 5 s");
+});
+
+test("a server close cancels the session watchdog of the old socket", async (t) => {
+  const { listener, sockets, lastSocket } = setup(t);
+  listener.start();
+  await flush();
+  lastSocket().open();
+  t.mock.timers.tick(120 * 60_000);
+  lastSocket().serverClose(1001);
+  t.mock.timers.tick(5_000);
+  await flush();
+  const second = lastSocket();
+  second.open();
+
+  t.mock.timers.tick(MAX_SESSION_MS - 120 * 60_000);
+  await flush();
+
+  assert.equal(second.closeCalls, 0);
+  assert.equal(sockets.length, 2);
 });
 
 test("stop() closes the socket and prevents any later reconnect", async (t) => {

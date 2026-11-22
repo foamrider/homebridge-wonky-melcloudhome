@@ -29,6 +29,10 @@ const INITIAL_RECONNECT_DELAY_MS = 5_000;
 const MAX_RECONNECT_DELAY_MS = 300_000;
 const RECONNECT_JITTER = 0.2;
 const STABLE_SESSION_MS = 60_000;
+// The server ends every session after about 2 hours. A session that outlives that is presumed
+// dead (for example after a router restart dropped the connection silently), because the
+// WHATWG API cannot send pings to find out.
+export const MAX_SESSION_MS = 135 * 60_000;
 
 const UNIT_MESSAGE_TYPES = new Set([
   "unitStateChanged",
@@ -87,6 +91,7 @@ export class PushListener {
   private generation = 0;
   private socket: PushSocket | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
+  private sessionTimer: NodeJS.Timeout | undefined;
   private openedAt: number | undefined;
   private failedAttempts = 0;
   /** The last connection state logged at info level; undefined until the first transition. */
@@ -114,6 +119,8 @@ export class PushListener {
     this.generation += 1;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    clearTimeout(this.sessionTimer);
+    this.sessionTimer = undefined;
 
     const socket = this.socket;
     this.socket = undefined;
@@ -152,7 +159,7 @@ export class PushListener {
     this.socket = socket;
     socket.addEventListener("open", () => {
       if (this.socket === socket) {
-        this.handleOpen();
+        this.handleOpen(socket);
       }
     });
     socket.addEventListener("message", (event) => {
@@ -175,8 +182,16 @@ export class PushListener {
     });
   }
 
-  private handleOpen(): void {
+  private handleOpen(socket: PushSocket): void {
     this.openedAt = Date.now();
+    this.sessionTimer = setTimeout(() => {
+      this.sessionTimer = undefined;
+      if (this.socket === socket) {
+        this.socket = undefined;
+        this.closeQuietly(socket);
+        this.handleDisconnected("session outlived the server's 2 hour limit");
+      }
+    }, MAX_SESSION_MS);
     if (this.announcedConnected !== true) {
       this.options.log.info("MELCloud Home push connected.");
       this.announcedConnected = true;
@@ -219,6 +234,9 @@ export class PushListener {
 
   /** Records the end of a connection attempt or session and schedules the next attempt. */
   private handleDisconnected(reason: string): void {
+    clearTimeout(this.sessionTimer);
+    this.sessionTimer = undefined;
+
     // Only a session that stayed open long enough proves the server accepts us again;
     // short sessions keep growing the delay so a flapping server is not hammered.
     if (this.openedAt !== undefined && Date.now() - this.openedAt >= STABLE_SESSION_MS) {
