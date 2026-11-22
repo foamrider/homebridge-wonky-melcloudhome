@@ -213,11 +213,14 @@ describe("fan speeds", () => {
   });
 });
 
-test("service names keep only HomeKit-safe characters", () => {
+test("names keep what HAP accepts and replace the rest", () => {
   const cases: Array<[text: string, expected: string]> = [
     ["Living Room Fan", "Living Room Fan"],
-    ["Living Room A/C Fan", "Living Room A C Fan"],
-    ["(Kid's room) - Standby!", "Kid's room Standby"],
+    ["Living Room A/C Fan", "Living Room A/C Fan"],
+    ["Stue-Varmepumpe", "Stue-Varmepumpe"],
+    ["Varmepumpe #1", "Varmepumpe 1"],
+    ["(Kid's room) - Standby!", "Kid's room) - Standby"],
+    ["Line\nbreak", "Line break"],
     ["Stue Varmepumpe", "Stue Varmepumpe"],
     ["Kjøkken 2", "Kjøkken 2"],
     ["'Office'", "Office"],

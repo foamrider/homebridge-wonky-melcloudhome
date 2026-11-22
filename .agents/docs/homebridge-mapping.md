@@ -5,7 +5,7 @@ How the plugin maps MELCloud Home units to HomeKit services. Code: `src/accessor
 ## Accessory shape
 
 - One accessory per unit. The UUID comes from the MELCloud Home unit id, so HomeKit identity survives restarts and renames.
-- Accessory names keep only letters, digits, spaces, and apostrophes (the rule both HAP 0.x and 1.x accept). A cached accessory whose name HAP rejects is renamed once, because HAP warns about it at every start and the Home app may refuse it. Homebridge 1.8 has no rename API, so there the old name stays.
+- Accessory and service names keep what HAP 2.x accepts: letters, digits, spaces, and common punctuation (`' ’ & ! . _ : ; ( ) / , -`) in the middle, and a letter or digit at both ends; other characters become spaces. HAP 0.x does not check names. A cached accessory whose name HAP rejects is renamed once, because HAP warns about it at every start and the Home app may refuse it. Homebridge 1.8 has no rename API, so there the old name stays.
 - AccessoryInformation: Manufacturer `Mitsubishi Electric`, Model `Air-to-Air` or `Air-to-Water`, SerialNumber = unit id.
 - Secondary services get a HomeKit-safe `Name` (letters, digits, spaces, apostrophes) and, once, a `ConfiguredName`, so a name the user sets in the Home app survives restarts.
 - The ATA fan service has no subtype (as it always had); the other secondary services use the subtypes `standby`, `dhw`, and `dhwPriority`.

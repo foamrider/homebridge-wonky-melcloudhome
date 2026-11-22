@@ -233,12 +233,12 @@ export const getFanSpeedForPercent = (
 };
 
 /**
- * A HomeKit-safe service name: letters, digits, spaces and apostrophes, starting and ending
- * with a letter or digit.
+ * A name that HAP accepts: letters, digits, spaces, and common punctuation (' ’ & ! . _ : ; ( ) / , -)
+ * in the middle, and a letter or digit at both ends. HAP 2.x checks this; HAP 0.x checks nothing.
  */
 export const toHapName = (text: string, fallback: string): string => {
   const name = text
-    .replace(/[^\p{L}\p{N}' ]+/gu, " ")
+    .replace(/[^\p{L}\p{N}\p{Zs}\u2019'&!._:;()/,-]+/gu, " ")
     .replace(/\s+/g, " ")
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
   return name.length > 0 ? name : fallback;

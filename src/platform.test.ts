@@ -698,12 +698,15 @@ describe("accessory registration (C9)", () => {
 
   test("a new accessory gets a name that HomeKit accepts", async () => {
     const harness = setup();
-    harness.session.units = [ataUnit("new", { name: "Living Room A/C" })];
+    harness.session.units = [
+      ataUnit("new", { name: "Living Room #2" }),
+      ataUnit("kept", { name: "Stue-Varmepumpe" }),
+    ];
     await harness.launch();
 
     assert.deepEqual(
       harness.calls.registered.map((accessory) => accessory.displayName),
-      ["Living Room A C"],
+      ["Living Room 2", "Stue-Varmepumpe"],
     );
   });
 

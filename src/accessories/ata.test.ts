@@ -65,12 +65,12 @@ describe("ATA accessory information and names", () => {
   });
 
   test("secondary services get a HomeKit-safe Name and ConfiguredName", () => {
-    const { fan, standby, heaterCooler, C, warnings } = setup(ataUnit({ name: "Living Room A/C" }));
+    const { fan, standby, heaterCooler, C, warnings } = setup(ataUnit({ name: "Living Room A/C #1" }));
 
-    assert.equal(heaterCooler.getCharacteristic(C.Name).value, "Living Room A C");
-    assert.equal(required(fan).getCharacteristic(C.Name).value, "Living Room A C Fan");
-    assert.equal(required(fan).getCharacteristic(C.ConfiguredName).value, "Living Room A C Fan");
-    assert.equal(required(standby).getCharacteristic(C.ConfiguredName).value, "Living Room A C Standby");
+    assert.equal(heaterCooler.getCharacteristic(C.Name).value, "Living Room A/C 1");
+    assert.equal(required(fan).getCharacteristic(C.Name).value, "Living Room A/C 1 Fan");
+    assert.equal(required(fan).getCharacteristic(C.ConfiguredName).value, "Living Room A/C 1 Fan");
+    assert.equal(required(standby).getCharacteristic(C.ConfiguredName).value, "Living Room A/C 1 Standby");
     assert.deepEqual(warnings, []);
   });
 
