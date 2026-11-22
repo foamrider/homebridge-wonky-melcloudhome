@@ -710,22 +710,28 @@ describe("accessory registration (C9)", () => {
     );
   });
 
-  test("a cached accessory with a name HomeKit rejects is renamed once", async (t) => {
+  // Decided when the test is defined: on Node 22, a test that skips itself at run time does not
+  // run afterEach, which would leave the mock timers enabled for the next test.
+  const renameSupported =
+    typeof Reflect.get(createTestHomebridge().api.platformAccessory.prototype, "updateDisplayName") ===
+    "function";
+
+  test(
+    "a cached accessory with a name HomeKit rejects is renamed once",
+    { skip: renameSupported ? false : "this Homebridge version cannot rename accessories; see the Homebridge 1.8 test" },
+    async () => {
     const harness = setup({
       cached: (api) => [cachedHeaterCooler(api, ataUnit("old", { name: "Varmepumpe #1" }))],
     });
     const cached = harness.cached[0];
     assert.ok(cached);
-    if (typeof Reflect.get(cached, "updateDisplayName") !== "function") {
-      t.skip("this Homebridge version cannot rename accessories; see the Homebridge 1.8 test");
-      return;
-    }
     harness.session.units = [ataUnit("old", { name: "Varmepumpe #1" })];
     await harness.launch();
 
     assert.equal(cached.displayName, "Varmepumpe 1");
     assert.ok(harness.calls.updated.includes(cached), "the new name is persisted");
-  });
+    },
+  );
 
   test("on Homebridge 1.8, which cannot rename, a cached accessory keeps its name and still works", async () => {
     const harness = setup({
