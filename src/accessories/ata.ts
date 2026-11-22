@@ -153,9 +153,13 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     const power = change.power ?? sliderPower;
 
     if (power === true) {
-      // A power-on without the mode can fault multi-split outdoor units.
+      // A power-on without the mode can fault multi-split outdoor units. The mode it carries is
+      // recorded too, so a poll that lands meanwhile cannot leave a different mode in the state.
       calls.push(() => this.client.setAtaPower(id, true, mode ?? undefined));
       patch.power = true;
+      if (mode !== null) {
+        patch.operationMode = mode;
+      }
     } else if (power === false) {
       calls.push(() => this.client.setAtaPower(id, false));
       patch.power = false;

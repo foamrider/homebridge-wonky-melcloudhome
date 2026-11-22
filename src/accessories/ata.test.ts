@@ -514,6 +514,24 @@ describe("ATA writes that overlap a slow request", () => {
     ]);
   });
 
+  test("a poll that lands during a power-on cannot leave a different mode than the one sent", async () => {
+    const { heaterCooler, handler, C, client, calls } = setup(ataUnit({ power: false, operationMode: "Heat" }));
+    const release = client.hold();
+
+    const write = writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.ACTIVE);
+    await settle();
+    assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Heat"]]);
+    handler.update(ataUnit({ power: false, operationMode: "Cool" }), Date.now());
+    release();
+    await write;
+    await settle();
+
+    assert.equal(
+      heaterCooler.getCharacteristic(C.TargetHeaterCoolerState).value,
+      C.TargetHeaterCoolerState.HEAT,
+    );
+  });
+
   test("an action that waits too long behind a slow one fails and is never sent", async (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
     const { heaterCooler, C, api, client, calls } = setup(ataUnit({ operationMode: "Heat" }));
