@@ -1,64 +1,39 @@
 import type { Logging } from "homebridge";
 
 import { MelCloudAuth } from "./auth";
+import { WriteCoalescer } from "./coalescer";
 import {
   API_BASE_URL,
   ATA_UNIT_PATH,
   ATW_UNIT_PATH,
   MOBILE_APP_USER_AGENT,
   USER_CONTEXT_PATH,
+  WS_HASH_URL,
 } from "./constants";
-import {
-  ATA_DEFAULT_CAPABILITIES,
-  ATW_DEFAULT_CAPABILITIES,
-  normalizeAtaFanSpeed,
-  normalizeAtaOperationMode,
-  normalizeAtaVaneVertical,
-  normalizeAtwZoneMode,
-  parseBool,
-  parseFloatValue,
-  parseSettings,
-} from "./context";
-import {
-  MelCloudApiError,
-  MelCloudAuthenticationError,
-  MelCloudError,
-  MelCloudRateLimitError,
-  MelCloudServiceUnavailableError,
-} from "./errors";
+import { parseUserContext } from "./context";
+import { MelCloudApiError, MelCloudAuthenticationError } from "./errors";
+import { isHtmlResponse, isSuccessStatus, parseJsonText, transientStatusError } from "./responses";
 import { HttpClient, type HttpResponse } from "../utils/http";
-import { RequestPacer } from "../utils/pacer";
+import { beforeDeadline, RequestPacer } from "../utils/pacer";
 import type {
   AtaFanSpeed,
   AtaOperationMode,
-  AtaUnit,
   AtaVaneVertical,
-  AtwUnit,
   AtwZoneMode,
   MelCloudSession,
   MelCloudUnit,
   UnitControl,
 } from "../types";
 
-type StoredCredentials = {
-  email: string;
-  password: string;
-};
-
-type UserContext = {
-  buildings?: Array<Record<string, unknown>>;
-  guestBuildings?: Array<Record<string, unknown>>;
-};
-
 type AtaUpdatePayload = {
   power: boolean | null;
   operationMode: AtaOperationMode | null;
-  setTemperature: number | null;
   setFanSpeed: AtaFanSpeed | null;
-  vaneVerticalDirection: AtaVaneVertical | null;
   vaneHorizontalDirection: string | null;
-  inStandbyMode: boolean | null;
+  vaneVerticalDirection: AtaVaneVertical | null;
+  setTemperature: number | null;
   temperatureIncrementOverride: number | null;
+  inStandbyMode: boolean | null;
 };
 
 type AtwUpdatePayload = {
@@ -76,418 +51,257 @@ type AtwUpdatePayload = {
   setCoolFlowTemperatureZone2: number | null;
 };
 
-type ApiErrorBody = {
-  message?: unknown;
+const EMPTY_ATA_PAYLOAD: AtaUpdatePayload = {
+  power: null,
+  operationMode: null,
+  setFanSpeed: null,
+  vaneHorizontalDirection: null,
+  vaneVerticalDirection: null,
+  setTemperature: null,
+  temperatureIncrementOverride: null,
+  inStandbyMode: null,
+};
+
+const EMPTY_ATW_PAYLOAD: AtwUpdatePayload = {
+  power: null,
+  setTankWaterTemperature: null,
+  forcedHotWaterMode: null,
+  setTemperatureZone1: null,
+  setTemperatureZone2: null,
+  operationModeZone1: null,
+  operationModeZone2: null,
+  inStandbyMode: null,
+  setHeatFlowTemperatureZone1: null,
+  setCoolFlowTemperatureZone1: null,
+  setHeatFlowTemperatureZone2: null,
+  setCoolFlowTemperatureZone2: null,
 };
 
 type ApiRequestOptions = {
-  method: "GET" | "POST" | "PUT" | "DELETE";
-  path: string;
+  method: "GET" | "PUT";
+  url: string;
   payload?: Record<string, unknown>;
+  /** Epoch ms. The request is not sent after this time. */
+  deadline?: number;
 };
 
-// Parse JSON defensively so transport errors stay separate from API failures.
-const parseJson = <T>(response: HttpResponse, context: string): T => {
+export type MelCloudClientOptions = {
+  /** Merge window for control writes to one unit. */
+  coalesceWindowMs?: number;
+  /** Time a control write may wait before it is sent. */
+  writeDeadlineMs?: number;
+};
+
+const parseApiJson = (response: HttpResponse, context: string): unknown => {
   try {
-    return JSON.parse(response.text) as T;
+    return parseJsonText(response.text);
   } catch (error) {
+    throw new MelCloudApiError(`${context} returned invalid JSON.`, response.status, { cause: error });
+  }
+};
+
+const apiErrorMessage = (response: HttpResponse): string => {
+  const fallback = `MELCloud Home API request failed (HTTP ${response.status}).`;
+  try {
+    const body = parseJsonText(response.text);
+    if (typeof body === "object" && body !== null && "message" in body) {
+      const { message } = body;
+      return typeof message === "string" && message.length > 0 ? message : fallback;
+    }
+  } catch {
+    // A non-JSON error body keeps the generic message.
+  }
+  return fallback;
+};
+
+const assertApiResponse = (response: HttpResponse): void => {
+  if (response.status === 401 || response.status === 403) {
+    throw new MelCloudAuthenticationError(
+      `MELCloud Home authentication failed (HTTP ${response.status}).`,
+    );
+  }
+
+  const transient = transientStatusError(response);
+  if (transient) {
+    throw transient;
+  }
+
+  if (response.status >= 300 && response.status < 400) {
     throw new MelCloudApiError(
-      `${context} returned invalid JSON: ${String(error)}`,
+      `MELCloud Home API answered with a redirect (HTTP ${response.status}).`,
       response.status,
     );
   }
-};
 
-// Detect HTML login or document responses that should never count as API success.
-const isHtmlResponse = (response: HttpResponse): boolean => {
-  const contentType = response.headers["content-type"]?.toLowerCase() ?? "";
-  const body = response.text.trimStart();
-
-  if (contentType.includes("text/html")) {
-    return true;
+  if (isHtmlResponse(response)) {
+    throw new MelCloudAuthenticationError("MELCloud Home returned HTML instead of API data.");
   }
 
-  return body.startsWith("<!DOCTYPE") || body.startsWith("<html");
+  if (!isSuccessStatus(response.status)) {
+    throw new MelCloudApiError(apiErrorMessage(response), response.status);
+  }
 };
 
 export class MelCloudClient implements UnitControl, MelCloudSession {
   private readonly log: Logging;
   private readonly http: HttpClient;
   private readonly auth: MelCloudAuth;
+  private readonly ataWrites: WriteCoalescer<AtaUpdatePayload>;
+  private readonly atwWrites: WriteCoalescer<AtwUpdatePayload>;
 
-  private credentials?: StoredCredentials;
-
-  constructor(log: Logging, http: HttpClient) {
+  constructor(log: Logging, http: HttpClient, options: MelCloudClientOptions = {}) {
     this.log = log;
     this.http = http;
     this.auth = new MelCloudAuth(log, http);
+    const coalescerOptions = { windowMs: options.coalesceWindowMs, deadlineMs: options.writeDeadlineMs };
+    this.ataWrites = new WriteCoalescer<AtaUpdatePayload>(
+      (unitId, fields, deadline) =>
+        this.sendUpdate(`${ATA_UNIT_PATH}/${unitId}`, { ...EMPTY_ATA_PAYLOAD, ...fields }, deadline),
+      // Both vane axes in one request on a unit without horizontal vanes: neither is applied.
+      { ...coalescerOptions, neverTogether: ["vaneVerticalDirection", "vaneHorizontalDirection"] },
+    );
+    this.atwWrites = new WriteCoalescer<AtwUpdatePayload>(
+      (unitId, fields, deadline) =>
+        this.sendUpdate(`${ATW_UNIT_PATH}/${unitId}`, { ...EMPTY_ATW_PAYLOAD, ...fields }, deadline),
+      coalescerOptions,
+    );
   }
 
-  async login(email: string, password: string): Promise<void> {
-    this.credentials = { email, password };
-    await this.auth.login(email, password);
+  login(email: string, password: string): Promise<void> {
+    return this.auth.login(email, password);
   }
 
-  async setAtaPower(
-    unitId: string,
-    power: boolean,
-    operationMode?: AtaOperationMode,
-  ): Promise<void> {
-    await this.updateAta(unitId, power && operationMode ? { power, operationMode } : { power });
+  setAtaPower(unitId: string, power: boolean, operationMode?: AtaOperationMode): Promise<void> {
+    return this.ataWrites.submit(unitId, power && operationMode ? { power, operationMode } : { power });
   }
 
-  async setAtaMode(unitId: string, mode: AtaOperationMode): Promise<void> {
-    await this.updateAta(unitId, { operationMode: mode });
+  setAtaMode(unitId: string, mode: AtaOperationMode): Promise<void> {
+    return this.ataWrites.submit(unitId, { operationMode: mode });
   }
 
-  async setAtaTemperature(unitId: string, temperature: number): Promise<void> {
-    await this.updateAta(unitId, { setTemperature: temperature });
+  setAtaTemperature(unitId: string, temperature: number): Promise<void> {
+    return this.ataWrites.submit(unitId, { setTemperature: temperature });
   }
 
-  async setAtaFanSpeed(unitId: string, fanSpeed: AtaFanSpeed): Promise<void> {
-    await this.updateAta(unitId, { setFanSpeed: fanSpeed });
+  setAtaFanSpeed(unitId: string, fanSpeed: AtaFanSpeed): Promise<void> {
+    return this.ataWrites.submit(unitId, { setFanSpeed: fanSpeed });
   }
 
-  async setAtaVaneVertical(unitId: string, direction: AtaVaneVertical): Promise<void> {
-    await this.updateAta(unitId, { vaneVerticalDirection: direction });
+  setAtaVaneVertical(unitId: string, direction: AtaVaneVertical): Promise<void> {
+    return this.ataWrites.submit(unitId, { vaneVerticalDirection: direction });
   }
 
-  async setAtaStandby(unitId: string, standby: boolean): Promise<void> {
-    await this.updateAta(unitId, { inStandbyMode: standby });
+  setAtaStandby(unitId: string, standby: boolean): Promise<void> {
+    return this.ataWrites.submit(unitId, { inStandbyMode: standby });
   }
 
-  async setAtwPower(unitId: string, power: boolean): Promise<void> {
-    await this.updateAtw(unitId, { power });
+  setAtwPower(unitId: string, power: boolean): Promise<void> {
+    return this.atwWrites.submit(unitId, { power });
   }
 
-  async setAtwMode(unitId: string, mode: AtwZoneMode): Promise<void> {
-    await this.updateAtw(unitId, { operationModeZone1: mode });
+  setAtwMode(unitId: string, mode: AtwZoneMode): Promise<void> {
+    return this.atwWrites.submit(unitId, { operationModeZone1: mode });
   }
 
-  async setAtwZoneTemperature(unitId: string, temperature: number): Promise<void> {
-    await this.updateAtw(unitId, { setTemperatureZone1: temperature });
+  setAtwZoneTemperature(unitId: string, temperature: number): Promise<void> {
+    return this.atwWrites.submit(unitId, { setTemperatureZone1: temperature });
   }
 
-  async setAtwTankTemperature(unitId: string, temperature: number): Promise<void> {
-    await this.updateAtw(unitId, { setTankWaterTemperature: temperature });
+  setAtwTankTemperature(unitId: string, temperature: number): Promise<void> {
+    return this.atwWrites.submit(unitId, { setTankWaterTemperature: temperature });
   }
 
-  async setAtwForcedHotWater(unitId: string, enabled: boolean): Promise<void> {
-    await this.updateAtw(unitId, { forcedHotWaterMode: enabled });
+  setAtwForcedHotWater(unitId: string, enabled: boolean): Promise<void> {
+    return this.atwWrites.submit(unitId, { forcedHotWaterMode: enabled });
   }
 
-  async setAtwStandby(unitId: string, standby: boolean): Promise<void> {
-    await this.updateAtw(unitId, { inStandbyMode: standby });
+  setAtwStandby(unitId: string, standby: boolean): Promise<void> {
+    return this.atwWrites.submit(unitId, { inStandbyMode: standby });
   }
 
   async fetchUnits(): Promise<MelCloudUnit[]> {
-    const context = await this.getUserContext();
-    const ownedBuildings = context.buildings ?? [];
-    const guestBuildings = context.guestBuildings ?? [];
-    const allBuildings = [...ownedBuildings, ...guestBuildings];
-    const units: MelCloudUnit[] = [];
+    const response = await this.requestWithAuthRetry({
+      method: "GET",
+      url: `${API_BASE_URL}${USER_CONTEXT_PATH}`,
+    });
 
-    for (const building of allBuildings) {
-      const airToAirUnits = Array.isArray(building.airToAirUnits)
-        ? building.airToAirUnits
-        : [];
-
-      for (const unit of airToAirUnits) {
-        units.push(this.mapAtaUnit(unit as Record<string, unknown>));
-      }
-
-      const airToWaterUnits = Array.isArray(building.airToWaterUnits)
-        ? building.airToWaterUnits
-        : [];
-
-      for (const unit of airToWaterUnits) {
-        units.push(this.mapAtwUnit(unit as Record<string, unknown>));
-      }
+    const { units, warnings } = parseUserContext(parseApiJson(response, "MELCloud Home context"));
+    for (const warning of warnings) {
+      this.log.warn("MELCloud Home context: %s", warning);
     }
 
     return units;
   }
 
-  getWebSocketHash(): Promise<string> {
-    return Promise.reject(new MelCloudError("The WebSocket hash request is not implemented yet."));
-  }
-
-  private async getUserContext(): Promise<UserContext> {
-    const response = await this.requestWithAuthRetry({
+  async getWebSocketHash(): Promise<string> {
+    const accessToken = await this.auth.getAccessToken();
+    const response = await this.http.request({
       method: "GET",
-      path: USER_CONTEXT_PATH,
+      url: WS_HASH_URL,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${accessToken}`,
+      },
     });
 
-    return parseJson<UserContext>(response, "MELCloud Home context");
+    if (response.status === 401 || response.status === 403) {
+      throw new MelCloudAuthenticationError(
+        `MELCloud Home WebSocket hash request was rejected (HTTP ${response.status}).`,
+      );
+    }
+
+    if (!isSuccessStatus(response.status)) {
+      throw new MelCloudApiError(
+        `MELCloud Home WebSocket hash request failed (HTTP ${response.status}).`,
+        response.status,
+      );
+    }
+
+    const body = parseApiJson(response, "MELCloud Home WebSocket hash");
+    const hash = typeof body === "object" && body !== null && "hash" in body ? body.hash : undefined;
+    if (typeof hash !== "string" || hash.length === 0) {
+      throw new MelCloudApiError("MELCloud Home WebSocket hash response did not include a hash.");
+    }
+
+    return hash;
   }
 
-  // Map the mobile BFF ATA response into the plugin's stable accessory shape.
-  private mapAtaUnit(unit: Record<string, unknown>): AtaUnit {
-    const settings = parseSettings(unit.settings);
-    const rawCapabilities =
-      typeof unit.capabilities === "object" && unit.capabilities !== null
-        ? (unit.capabilities as Record<string, unknown>)
-        : {};
-
-    const mergedCapabilities = {
-      ...ATA_DEFAULT_CAPABILITIES,
-      minTempHeat:
-        parseFloatValue(rawCapabilities.minTempHeat) ??
-        ATA_DEFAULT_CAPABILITIES.minTempHeat,
-      maxTempHeat:
-        parseFloatValue(rawCapabilities.maxTempHeat) ??
-        ATA_DEFAULT_CAPABILITIES.maxTempHeat,
-      minTempCoolDry:
-        parseFloatValue(rawCapabilities.minTempCoolDry) ??
-        ATA_DEFAULT_CAPABILITIES.minTempCoolDry,
-      maxTempCoolDry:
-        parseFloatValue(rawCapabilities.maxTempCoolDry) ??
-        ATA_DEFAULT_CAPABILITIES.maxTempCoolDry,
-      minTempAutomatic:
-        parseFloatValue(rawCapabilities.minTempAutomatic) ??
-        ATA_DEFAULT_CAPABILITIES.minTempAutomatic,
-      maxTempAutomatic:
-        parseFloatValue(rawCapabilities.maxTempAutomatic) ??
-        ATA_DEFAULT_CAPABILITIES.maxTempAutomatic,
-      hasHalfDegreeIncrements: parseBool(
-        rawCapabilities.hasHalfDegreeIncrements,
-      ),
-      hasAutomaticFanSpeed: parseBool(rawCapabilities.hasAutomaticFanSpeed),
-      numberOfFanSpeeds: parseFloatValue(rawCapabilities.numberOfFanSpeeds) ?? 5,
-      hasSwing: parseBool(rawCapabilities.hasSwing),
-      hasAirDirection: parseBool(rawCapabilities.hasAirDirection),
-      hasStandby: parseBool(rawCapabilities.hasStandby),
-      hasCoolOperationMode: parseBool(rawCapabilities.hasCoolOperationMode),
-      hasHeatOperationMode: parseBool(rawCapabilities.hasHeatOperationMode),
-      hasAutoOperationMode: parseBool(rawCapabilities.hasAutoOperationMode),
-      hasDryOperationMode: parseBool(rawCapabilities.hasDryOperationMode),
-    };
-
-    return {
-      id: String(unit.id),
-      name:
-        typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATA",
-      type: "ata",
-      power: parseBool(settings.Power),
-      operationMode: normalizeAtaOperationMode(settings.OperationMode),
-      setTemperature: parseFloatValue(settings.SetTemperature),
-      roomTemperature: parseFloatValue(settings.RoomTemperature),
-      setFanSpeed: normalizeAtaFanSpeed(settings.SetFanSpeed),
-      vaneVerticalDirection: normalizeAtaVaneVertical(settings.VaneVerticalDirection),
-      inStandbyMode: parseBool(settings.InStandbyMode),
-      capabilities: mergedCapabilities,
-    };
+  private async sendUpdate(path: string, payload: Record<string, unknown>, deadline: number): Promise<void> {
+    await this.requestWithAuthRetry({ method: "PUT", url: `${API_BASE_URL}${path}`, payload, deadline });
   }
 
-  // Map the mobile BFF ATW response into the plugin's stable accessory shape.
-  private mapAtwUnit(unit: Record<string, unknown>): AtwUnit {
-    const settings = parseSettings(unit.settings);
-    const rawCapabilities =
-      typeof unit.capabilities === "object" && unit.capabilities !== null
-        ? (unit.capabilities as Record<string, unknown>)
-        : {};
-
-    const hasCoolingFromSettings = parseBool(settings.HasCoolingMode);
-    const mergedCapabilities = {
-      ...ATW_DEFAULT_CAPABILITIES,
-      hasHotWater: parseBool(rawCapabilities.hasHotWater),
-      hasCoolingMode:
-        hasCoolingFromSettings || parseBool(rawCapabilities.hasCoolingMode),
-      hasHalfDegrees: parseBool(rawCapabilities.hasHalfDegrees),
-      hasZone2: parseBool(rawCapabilities.hasZone2),
-      hasStandby: parseBool(rawCapabilities.hasStandby),
-    };
-
-    return {
-      id: String(unit.id),
-      name:
-        typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATW",
-      type: "atw",
-      power: parseBool(settings.Power),
-      operationModeZone1: normalizeAtwZoneMode(settings.OperationModeZone1),
-      operationStatus: settings.OperationMode || null,
-      setTemperatureZone1: parseFloatValue(settings.SetTemperatureZone1),
-      roomTemperatureZone1: parseFloatValue(settings.RoomTemperatureZone1),
-      setTankWaterTemperature: parseFloatValue(settings.SetTankWaterTemperature),
-      tankWaterTemperature: parseFloatValue(settings.TankWaterTemperature),
-      forcedHotWaterMode: parseBool(settings.ForcedHotWaterMode),
-      inStandbyMode: parseBool(settings.InStandbyMode),
-      capabilities: mergedCapabilities,
-    };
-  }
-
-  private async updateAta(
-    unitId: string,
-    updates: Partial<AtaUpdatePayload>,
-  ): Promise<void> {
-    const payload: AtaUpdatePayload = {
-      power: null,
-      operationMode: null,
-      setTemperature: null,
-      setFanSpeed: null,
-      vaneVerticalDirection: null,
-      vaneHorizontalDirection: null,
-      inStandbyMode: null,
-      temperatureIncrementOverride: null,
-      ...updates,
-    };
-
-    await this.requestWithAuthRetry({
-      method: "PUT",
-      path: `${ATA_UNIT_PATH}/${unitId}`,
-      payload,
-    });
-  }
-
-  private async updateAtw(
-    unitId: string,
-    updates: Partial<AtwUpdatePayload>,
-  ): Promise<void> {
-    const payload: AtwUpdatePayload = {
-      power: null,
-      setTankWaterTemperature: null,
-      forcedHotWaterMode: null,
-      setTemperatureZone1: null,
-      setTemperatureZone2: null,
-      operationModeZone1: null,
-      operationModeZone2: null,
-      inStandbyMode: null,
-      setHeatFlowTemperatureZone1: null,
-      setCoolFlowTemperatureZone1: null,
-      setHeatFlowTemperatureZone2: null,
-      setCoolFlowTemperatureZone2: null,
-      ...updates,
-    };
-
-    await this.requestWithAuthRetry({
-      method: "PUT",
-      path: `${ATW_UNIT_PATH}/${unitId}`,
-      payload,
-    });
-  }
-
-  private async requestWithAuthRetry(options: {
-    method: "GET" | "POST" | "PUT" | "DELETE";
-    path: string;
-    payload?: Record<string, unknown>;
-  }): Promise<HttpResponse> {
+  // One recovery and one retry after the API rejects the bearer token.
+  private async requestWithAuthRetry(options: ApiRequestOptions): Promise<HttpResponse> {
+    const accessToken = await beforeDeadline(this.auth.getAccessToken(), options.deadline);
     try {
-      return await this.apiRequest(options);
+      return await this.apiRequest(options, accessToken);
     } catch (error) {
       if (!(error instanceof MelCloudAuthenticationError)) {
         throw error;
       }
 
-      await this.recoverAuthentication(error);
-      return this.apiRequest(options);
+      this.log.warn("MELCloud Home session expired; recovering authentication.");
+      await beforeDeadline(this.auth.handleRejectedToken(accessToken), options.deadline);
+      const retryToken = await beforeDeadline(this.auth.getAccessToken(), options.deadline);
+      return this.apiRequest(options, retryToken);
     }
   }
 
-  /**
-   * Run a mobile BFF request with the current bearer token.
-   */
-  private async apiRequest(options: ApiRequestOptions): Promise<HttpResponse> {
-    if (this.auth.isTokenExpired()) {
-      await this.refreshOrRelogin();
-    }
-
+  private async apiRequest(options: ApiRequestOptions, accessToken: string): Promise<HttpResponse> {
     const response = await this.http.request({
       method: options.method,
-      url: `${API_BASE_URL}${options.path}`,
+      url: options.url,
       headers: {
         Accept: "application/json",
-        Authorization: this.auth.authorizationHeader,
+        Authorization: `Bearer ${accessToken}`,
         ...(options.payload ? { "Content-Type": "application/json" } : {}),
       },
       body: options.payload ? JSON.stringify(options.payload) : undefined,
+      deadline: options.deadline,
     });
 
-    this.assertApiResponse(response);
+    assertApiResponse(response);
     return response;
-  }
-
-  private async recoverAuthentication(
-    error: MelCloudAuthenticationError,
-  ): Promise<void> {
-    this.log.warn("MELCloud Home session expired; recovering authentication.");
-
-    try {
-      await this.refreshOrRelogin();
-    } catch (refreshError) {
-      throw refreshError instanceof Error ? refreshError : error;
-    }
-  }
-
-  private async refreshOrRelogin(): Promise<void> {
-    try {
-      await this.auth.refreshAccessToken();
-      return;
-    } catch (error) {
-      if (error instanceof MelCloudRateLimitError) {
-        throw error;
-      }
-
-      if (
-        error instanceof MelCloudApiError &&
-        error.statusCode === 429
-      ) {
-        throw new MelCloudRateLimitError();
-      }
-
-      if (error instanceof MelCloudServiceUnavailableError) {
-        throw error;
-      }
-
-      await this.reauthenticate();
-    }
-  }
-
-  private async reauthenticate(): Promise<void> {
-    if (!this.credentials) {
-      throw new MelCloudAuthenticationError(
-        "MELCloud Home session recovery requires stored credentials.",
-      );
-    }
-
-    await this.auth.login(this.credentials.email, this.credentials.password);
-  }
-
-  private assertApiResponse(response: HttpResponse): void {
-    if (response.status === 401 || response.status === 403) {
-      throw new MelCloudAuthenticationError(
-        `MELCloud Home authentication failed (HTTP ${response.status}).`,
-      );
-    }
-
-    if (response.status === 429) {
-      throw new MelCloudRateLimitError();
-    }
-
-    if (response.status >= 500) {
-      throw new MelCloudServiceUnavailableError(response.status);
-    }
-
-    if (isHtmlResponse(response)) {
-      throw new MelCloudAuthenticationError(
-        "MELCloud Home returned HTML instead of API data.",
-      );
-    }
-
-    if (response.status >= 400) {
-      let message = `MELCloud Home API request failed (HTTP ${response.status}).`;
-      if (response.text) {
-        try {
-          const errorBody = JSON.parse(response.text) as ApiErrorBody;
-          if (typeof errorBody.message === "string" && errorBody.message.length > 0) {
-            message = errorBody.message;
-          }
-        } catch {
-          // Keep the generic message when the error body is not JSON.
-        }
-      }
-
-      throw new MelCloudApiError(message, response.status);
-    }
   }
 }
 
