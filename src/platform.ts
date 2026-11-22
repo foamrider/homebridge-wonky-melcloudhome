@@ -1,25 +1,22 @@
 import type {
   API,
   DynamicPlatformPlugin,
-  Logger,
+  Logging,
   PlatformAccessory,
   PlatformConfig,
 } from "homebridge";
 
 import { PLATFORM_NAME, PLUGIN_NAME } from "./settings";
 import { parseConfig } from "./config";
-import type { MelCloudHomeConfig, MelCloudUnit } from "./types";
-import { MelCloudClient } from "./client/melcloud";
+import type { MelCloudHomeConfig, MelCloudUnit, RefreshRequester } from "./types";
+import { createMelCloudClient, type MelCloudClient } from "./client/melcloud";
 import {
   MelCloudAuthenticationError,
   MelCloudRateLimitError,
   MelCloudServiceUnavailableError,
 } from "./client/errors";
-import { RequestPacer } from "./utils/pacer";
-import { HttpClient } from "./utils/http";
 import { AtaAccessory } from "./accessories/ata";
 import { AtwAccessory } from "./accessories/atw";
-import { MOBILE_APP_USER_AGENT } from "./client/constants";
 
 export class MelCloudHomePlatform implements DynamicPlatformPlugin {
   private accessories: PlatformAccessory[] = [];
@@ -27,9 +24,10 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
   private readonly configData?: MelCloudHomeConfig;
   private pollingHandle?: NodeJS.Timeout;
   private accessoryMap = new Map<string, AtaAccessory | AtwAccessory>();
+  private readonly refreshRequester: RefreshRequester = { requestRefresh: () => undefined };
 
   constructor(
-    public readonly log: Logger,
+    public readonly log: Logging,
     public readonly config: PlatformConfig,
     public readonly api: API,
   ) {
@@ -39,9 +37,7 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
     }
 
     this.configData = parseConfig(this.log, this.config);
-    const pacer = new RequestPacer(500);
-    const http = new HttpClient(pacer, MOBILE_APP_USER_AGENT);
-    this.client = new MelCloudClient(this.log, http);
+    this.client = createMelCloudClient(this.log);
 
     this.log.info(
       "%s (%s) platform initialized.",
@@ -90,9 +86,10 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
     }
 
     try {
+      const fetchedAt = Date.now();
       const units = await this.client.fetchUnits();
       this.log.debug("Discovered %s MELCloud units.", units.length);
-      this.applyAccessoryChanges(units);
+      this.applyAccessoryChanges(units, fetchedAt);
     } catch (error) {
       if (error instanceof MelCloudAuthenticationError) {
         this.log.error("MELCloud Home authentication failed: %s", error.message);
@@ -113,7 +110,7 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
     }
   }
 
-  private applyAccessoryChanges(units: MelCloudUnit[]): void {
+  private applyAccessoryChanges(units: MelCloudUnit[], fetchedAt: number): void {
     if (!this.client || !this.configData) {
       return;
     }
@@ -129,9 +126,9 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
         const handler = this.accessoryMap.get(uuid);
         if (handler) {
           if (unit.type === "ata" && handler instanceof AtaAccessory) {
-            handler.update(unit);
+            handler.update(unit, fetchedAt);
           } else if (unit.type === "atw" && handler instanceof AtwAccessory) {
-            handler.update(unit);
+            handler.update(unit, fetchedAt);
           }
         } else {
           this.registerAccessory(existingAccessory, unit, this.client, this.configData);
@@ -167,29 +164,20 @@ export class MelCloudHomePlatform implements DynamicPlatformPlugin {
     client: MelCloudClient,
     config: MelCloudHomeConfig,
   ): void {
+    const deps = {
+      log: this.log,
+      api: this.api,
+      accessory,
+      client,
+      config,
+      refresh: this.refreshRequester,
+    };
+
     if (unit.type === "ata") {
-      const handler = new AtaAccessory(
-        this.log,
-        accessory,
-        this.api,
-        client,
-        config,
-        unit,
-      );
-      this.accessoryMap.set(accessory.UUID, handler);
+      this.accessoryMap.set(accessory.UUID, new AtaAccessory({ ...deps, unit }));
       return;
     }
 
-    if (unit.type === "atw") {
-      const handler = new AtwAccessory(
-        this.log,
-        accessory,
-        this.api,
-        client,
-        config,
-        unit,
-      );
-      this.accessoryMap.set(accessory.UUID, handler);
-    }
+    this.accessoryMap.set(accessory.UUID, new AtwAccessory({ ...deps, unit }));
   }
 }

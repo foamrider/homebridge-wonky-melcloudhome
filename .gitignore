@@ -10,3 +10,4 @@ pnpm-debug.log*
 .cache/
 coverage/
 *.tsbuildinfo
+build/

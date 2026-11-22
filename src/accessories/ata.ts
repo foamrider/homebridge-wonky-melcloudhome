@@ -1,41 +1,40 @@
 import type {
   API,
   CharacteristicValue,
-  Logger,
+  Logging,
   PlatformAccessory,
   Service,
 } from "homebridge";
 
-import type { MelCloudClient } from "../client/melcloud";
-import type { AtaUnit, MelCloudHomeConfig } from "../types";
 import {
   ATA_FAN_SPEEDS,
   ATA_OPERATION_MODES,
-  getAtaTemperatureRange,
-} from "../utils/mapping";
+  type AccessoryDeps,
+  type AtaOperationMode,
+  type AtaUnit,
+  type MelCloudHomeConfig,
+  type UnitAccessoryHandler,
+  type UnitControl,
+} from "../types";
+import { getAtaTemperatureRange } from "../utils/mapping";
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
-export class AtaAccessory {
-  private readonly log: Logger;
+export class AtaAccessory implements UnitAccessoryHandler<AtaUnit> {
+  private readonly log: Logging;
   private readonly accessory: PlatformAccessory;
   private readonly api: API;
-  private readonly client: MelCloudClient;
+  private readonly client: UnitControl;
   private readonly config: MelCloudHomeConfig;
   private readonly service: Service;
   private fanService?: Service;
   private standbyService?: Service;
   private unit: AtaUnit;
+  private lastWriteCompletedAt = 0;
 
-  constructor(
-    log: Logger,
-    accessory: PlatformAccessory,
-    api: API,
-    client: MelCloudClient,
-    config: MelCloudHomeConfig,
-    unit: AtaUnit,
-  ) {
+  constructor(deps: AccessoryDeps<AtaUnit>) {
+    const { log, accessory, api, client, config, unit } = deps;
     this.log = log;
     this.accessory = accessory;
     this.api = api;
@@ -68,10 +67,16 @@ export class AtaAccessory {
     this.configureCharacteristics();
   }
 
-  update(unit: AtaUnit): void {
+  update(unit: AtaUnit, fetchedAt: number): void {
+    if (fetchedAt < this.lastWriteCompletedAt) {
+      return;
+    }
+
     this.unit = unit;
     this.refreshCharacteristics();
   }
+
+  setReachable(): void {}
 
   private configureCharacteristics(): void {
     const { Characteristic } = this.api.hap;
@@ -245,7 +250,7 @@ export class AtaAccessory {
     if (speed === "Auto") {
       return 0;
     }
-    const index = ATA_FAN_SPEEDS.indexOf(speed as typeof ATA_FAN_SPEEDS[number]);
+    const index = ATA_FAN_SPEEDS.indexOf(speed);
     if (index <= 0) {
       return 0;
     }
@@ -272,7 +277,7 @@ export class AtaAccessory {
   private async handleTargetState(value: CharacteristicValue): Promise<void> {
     try {
       const { Characteristic } = this.api.hap;
-      let mode = "Automatic";
+      let mode: AtaOperationMode = "Automatic";
       if (value === Characteristic.TargetHeaterCoolerState.HEAT) {
         mode = "Heat";
       } else if (value === Characteristic.TargetHeaterCoolerState.COOL) {
@@ -281,7 +286,7 @@ export class AtaAccessory {
         mode = "Automatic";
       }
 
-      if (!ATA_OPERATION_MODES.includes(mode as typeof ATA_OPERATION_MODES[number])) {
+      if (!ATA_OPERATION_MODES.includes(mode)) {
         this.log.warn("Unsupported ATA mode requested: %s", mode);
         return;
       }
@@ -349,7 +354,7 @@ export class AtaAccessory {
         ATA_FAN_SPEEDS.length - 1,
         Math.max(1, Math.round((speed / 100) * (ATA_FAN_SPEEDS.length - 1))),
       );
-      await this.client.setAtaFanSpeed(this.unit.id, ATA_FAN_SPEEDS[index]);
+      await this.client.setAtaFanSpeed(this.unit.id, ATA_FAN_SPEEDS[index] ?? "Auto");
     } catch (error) {
       this.log.error("Failed to set ATA fan speed: %s", error);
       throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);

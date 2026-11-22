@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import type { Logger } from "homebridge";
+import type { Logging } from "homebridge";
 
 import {
   AUTH_BASE_URL,
@@ -104,14 +104,14 @@ const parseExpiresIn = (value: unknown): number => {
 };
 
 export class MelCloudAuth {
-  private readonly log: Logger;
+  private readonly log: Logging;
   private readonly http: HttpClient;
 
   private accessToken: string | null = null;
   private refreshToken: string | null = null;
   private tokenExpiry = 0;
 
-  constructor(log: Logger, http: HttpClient) {
+  constructor(log: Logging, http: HttpClient) {
     this.log = log;
     this.http = http;
   }

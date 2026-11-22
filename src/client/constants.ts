@@ -13,6 +13,9 @@ export const MOBILE_APP_USER_AGENT =
 export const COGNITO_LOGIN_USER_AGENT =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22F76";
 
+export const WS_HASH_URL = "https://6x2dgdulg7omjsxalnhmo4ynba0dcgwk.lambda-url.eu-west-1.on.aws/";
+export const WS_URL = "wss://ws.melcloudhome.com";
+
 export const USER_CONTEXT_PATH = "/context";
 export const ATA_UNIT_PATH = "/monitor/ataunit";
 export const ATW_UNIT_PATH = "/monitor/atwunit";

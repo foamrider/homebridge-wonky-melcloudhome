@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Node ${{ matrix.node }}, Homebridge ${{ matrix.homebridge }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24", "26"]
+        homebridge: ["2.5", "1.11"]
+        exclude:
+          # Homebridge 1.11 supports Node 18 to 24.
+          - node: "26"
+            homebridge: "1.11"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - if: matrix.homebridge == '1.11'
+        run: npm install --no-save homebridge@~1.11.0
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build

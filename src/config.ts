@@ -1,11 +1,11 @@
-import type { Logger, PlatformConfig } from "homebridge";
+import type { Logging, PlatformConfig } from "homebridge";
 
 import type { MelCloudHomeConfig } from "./types";
 
 const DEFAULT_POLLING_INTERVAL_SECONDS = 60;
 
 export const parseConfig = (
-  log: Logger,
+  log: Logging,
   config: PlatformConfig,
 ): MelCloudHomeConfig => {
   const email = typeof config.email === "string" ? config.email : "";

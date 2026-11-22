@@ -1,38 +1,38 @@
 import type {
   API,
   CharacteristicValue,
-  Logger,
+  Logging,
   PlatformAccessory,
   Service,
 } from "homebridge";
 
-import type { MelCloudClient } from "../client/melcloud";
-import type { AtwUnit, MelCloudHomeConfig } from "../types";
-import { ATW_COOL_MODES } from "../utils/mapping";
+import type {
+  AccessoryDeps,
+  AtwUnit,
+  MelCloudHomeConfig,
+  UnitAccessoryHandler,
+  UnitControl,
+} from "../types";
+import { isAtwCoolMode } from "../utils/mapping";
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
-export class AtwAccessory {
-  private readonly log: Logger;
+export class AtwAccessory implements UnitAccessoryHandler<AtwUnit> {
+  private readonly log: Logging;
   private readonly accessory: PlatformAccessory;
   private readonly api: API;
-  private readonly client: MelCloudClient;
+  private readonly client: UnitControl;
   private readonly config: MelCloudHomeConfig;
   private readonly service: Service;
   private dhwService?: Service;
   private dhwPriorityService?: Service;
   private standbyService?: Service;
   private unit: AtwUnit;
+  private lastWriteCompletedAt = 0;
 
-  constructor(
-    log: Logger,
-    accessory: PlatformAccessory,
-    api: API,
-    client: MelCloudClient,
-    config: MelCloudHomeConfig,
-    unit: AtwUnit,
-  ) {
+  constructor(deps: AccessoryDeps<AtwUnit>) {
+    const { log, accessory, api, client, config, unit } = deps;
     this.log = log;
     this.accessory = accessory;
     this.api = api;
@@ -79,10 +79,16 @@ export class AtwAccessory {
     this.configureCharacteristics();
   }
 
-  update(unit: AtwUnit): void {
+  update(unit: AtwUnit, fetchedAt: number): void {
+    if (fetchedAt < this.lastWriteCompletedAt) {
+      return;
+    }
+
     this.unit = unit;
     this.refreshCharacteristics();
   }
+
+  setReachable(): void {}
 
   private configureCharacteristics(): void {
     const { Characteristic } = this.api.hap;
@@ -210,11 +216,7 @@ export class AtwAccessory {
 
   private getTargetState(): number {
     const { Characteristic } = this.api.hap;
-    if (
-      ATW_COOL_MODES.includes(
-        this.unit.operationModeZone1 as typeof ATW_COOL_MODES[number],
-      )
-    ) {
+    if (isAtwCoolMode(this.unit.operationModeZone1)) {
       return Characteristic.TargetHeaterCoolerState.COOL;
     }
     return Characteristic.TargetHeaterCoolerState.HEAT;
@@ -231,11 +233,7 @@ export class AtwAccessory {
     if (this.unit.operationStatus === "HotWater") {
       return Characteristic.CurrentHeaterCoolerState.IDLE;
     }
-    if (
-      ATW_COOL_MODES.includes(
-        this.unit.operationStatus as typeof ATW_COOL_MODES[number],
-      )
-    ) {
+    if (isAtwCoolMode(this.unit.operationStatus)) {
       return Characteristic.CurrentHeaterCoolerState.COOLING;
     }
     return Characteristic.CurrentHeaterCoolerState.HEATING;

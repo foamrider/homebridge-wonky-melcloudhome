@@ -1,21 +1,44 @@
-import type { Logger } from "homebridge";
+import type { Logging } from "homebridge";
 
 import { MelCloudAuth } from "./auth";
-import { API_BASE_URL, ATA_UNIT_PATH, ATW_UNIT_PATH, USER_CONTEXT_PATH } from "./constants";
 import {
-  MelCloudApiError,
-  MelCloudAuthenticationError,
-  MelCloudRateLimitError,
-  MelCloudServiceUnavailableError,
-} from "./errors";
-import type { HttpClient, HttpResponse } from "../utils/http";
-import type { AtaUnit, AtwUnit, MelCloudUnit } from "../types";
+  API_BASE_URL,
+  ATA_UNIT_PATH,
+  ATW_UNIT_PATH,
+  MOBILE_APP_USER_AGENT,
+  USER_CONTEXT_PATH,
+} from "./constants";
 import {
   ATA_DEFAULT_CAPABILITIES,
   ATW_DEFAULT_CAPABILITIES,
   normalizeAtaFanSpeed,
+  normalizeAtaOperationMode,
   normalizeAtaVaneVertical,
-} from "../utils/mapping";
+  normalizeAtwZoneMode,
+  parseBool,
+  parseFloatValue,
+  parseSettings,
+} from "./context";
+import {
+  MelCloudApiError,
+  MelCloudAuthenticationError,
+  MelCloudError,
+  MelCloudRateLimitError,
+  MelCloudServiceUnavailableError,
+} from "./errors";
+import { HttpClient, type HttpResponse } from "../utils/http";
+import { RequestPacer } from "../utils/pacer";
+import type {
+  AtaFanSpeed,
+  AtaOperationMode,
+  AtaUnit,
+  AtaVaneVertical,
+  AtwUnit,
+  AtwZoneMode,
+  MelCloudSession,
+  MelCloudUnit,
+  UnitControl,
+} from "../types";
 
 type StoredCredentials = {
   email: string;
@@ -29,10 +52,10 @@ type UserContext = {
 
 type AtaUpdatePayload = {
   power: boolean | null;
-  operationMode: string | null;
+  operationMode: AtaOperationMode | null;
   setTemperature: number | null;
-  setFanSpeed: string | null;
-  vaneVerticalDirection: string | null;
+  setFanSpeed: AtaFanSpeed | null;
+  vaneVerticalDirection: AtaVaneVertical | null;
   vaneHorizontalDirection: string | null;
   inStandbyMode: boolean | null;
   temperatureIncrementOverride: number | null;
@@ -44,8 +67,8 @@ type AtwUpdatePayload = {
   forcedHotWaterMode: boolean | null;
   setTemperatureZone1: number | null;
   setTemperatureZone2: number | null;
-  operationModeZone1: string | null;
-  operationModeZone2: string | null;
+  operationModeZone1: AtwZoneMode | null;
+  operationModeZone2: AtwZoneMode | null;
   inStandbyMode: boolean | null;
   setHeatFlowTemperatureZone1: number | null;
   setCoolFlowTemperatureZone1: number | null;
@@ -61,52 +84,6 @@ type ApiRequestOptions = {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
   payload?: Record<string, unknown>;
-};
-
-const parseBool = (value: unknown): boolean => {
-  if (typeof value === "boolean") {
-    return value;
-  }
-
-  if (value === null || value === undefined) {
-    return false;
-  }
-
-  return String(value).toLowerCase() === "true";
-};
-
-const parseFloatValue = (value: unknown): number | null => {
-  if (value === null || value === undefined || value === "") {
-    return null;
-  }
-
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-};
-
-// Normalize the MELCloud Home settings array into a simple name/value lookup.
-const parseSettings = (settings: unknown): Record<string, string> => {
-  if (!Array.isArray(settings)) {
-    return {};
-  }
-
-  const parsed: Record<string, string> = {};
-  for (const entry of settings) {
-    if (
-      typeof entry !== "object" ||
-      entry === null ||
-      !("name" in entry) ||
-      !("value" in entry)
-    ) {
-      continue;
-    }
-
-    const name = String((entry as { name: unknown }).name);
-    const value = (entry as { value: unknown }).value;
-    parsed[name] = value === null || value === undefined ? "" : String(value);
-  }
-
-  return parsed;
 };
 
 // Parse JSON defensively so transport errors stay separate from API failures.
@@ -133,14 +110,14 @@ const isHtmlResponse = (response: HttpResponse): boolean => {
   return body.startsWith("<!DOCTYPE") || body.startsWith("<html");
 };
 
-export class MelCloudClient {
-  private readonly log: Logger;
+export class MelCloudClient implements UnitControl, MelCloudSession {
+  private readonly log: Logging;
   private readonly http: HttpClient;
   private readonly auth: MelCloudAuth;
 
   private credentials?: StoredCredentials;
 
-  constructor(log: Logger, http: HttpClient) {
+  constructor(log: Logging, http: HttpClient) {
     this.log = log;
     this.http = http;
     this.auth = new MelCloudAuth(log, http);
@@ -151,11 +128,15 @@ export class MelCloudClient {
     await this.auth.login(email, password);
   }
 
-  async setAtaPower(unitId: string, power: boolean): Promise<void> {
-    await this.updateAta(unitId, { power });
+  async setAtaPower(
+    unitId: string,
+    power: boolean,
+    operationMode?: AtaOperationMode,
+  ): Promise<void> {
+    await this.updateAta(unitId, power && operationMode ? { power, operationMode } : { power });
   }
 
-  async setAtaMode(unitId: string, mode: string): Promise<void> {
+  async setAtaMode(unitId: string, mode: AtaOperationMode): Promise<void> {
     await this.updateAta(unitId, { operationMode: mode });
   }
 
@@ -163,11 +144,11 @@ export class MelCloudClient {
     await this.updateAta(unitId, { setTemperature: temperature });
   }
 
-  async setAtaFanSpeed(unitId: string, fanSpeed: string): Promise<void> {
+  async setAtaFanSpeed(unitId: string, fanSpeed: AtaFanSpeed): Promise<void> {
     await this.updateAta(unitId, { setFanSpeed: fanSpeed });
   }
 
-  async setAtaVaneVertical(unitId: string, direction: string): Promise<void> {
+  async setAtaVaneVertical(unitId: string, direction: AtaVaneVertical): Promise<void> {
     await this.updateAta(unitId, { vaneVerticalDirection: direction });
   }
 
@@ -179,7 +160,7 @@ export class MelCloudClient {
     await this.updateAtw(unitId, { power });
   }
 
-  async setAtwMode(unitId: string, mode: string): Promise<void> {
+  async setAtwMode(unitId: string, mode: AtwZoneMode): Promise<void> {
     await this.updateAtw(unitId, { operationModeZone1: mode });
   }
 
@@ -227,6 +208,10 @@ export class MelCloudClient {
     return units;
   }
 
+  getWebSocketHash(): Promise<string> {
+    return Promise.reject(new MelCloudError("The WebSocket hash request is not implemented yet."));
+  }
+
   private async getUserContext(): Promise<UserContext> {
     const response = await this.requestWithAuthRetry({
       method: "GET",
@@ -268,8 +253,9 @@ export class MelCloudClient {
         rawCapabilities.hasHalfDegreeIncrements,
       ),
       hasAutomaticFanSpeed: parseBool(rawCapabilities.hasAutomaticFanSpeed),
-      numberOfFanSpeeds: Number(rawCapabilities.numberOfFanSpeeds ?? 5),
+      numberOfFanSpeeds: parseFloatValue(rawCapabilities.numberOfFanSpeeds) ?? 5,
       hasSwing: parseBool(rawCapabilities.hasSwing),
+      hasAirDirection: parseBool(rawCapabilities.hasAirDirection),
       hasStandby: parseBool(rawCapabilities.hasStandby),
       hasCoolOperationMode: parseBool(rawCapabilities.hasCoolOperationMode),
       hasHeatOperationMode: parseBool(rawCapabilities.hasHeatOperationMode),
@@ -283,13 +269,11 @@ export class MelCloudClient {
         typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATA",
       type: "ata",
       power: parseBool(settings.Power),
-      operationMode: settings.OperationMode ?? "Heat",
+      operationMode: normalizeAtaOperationMode(settings.OperationMode),
       setTemperature: parseFloatValue(settings.SetTemperature),
       roomTemperature: parseFloatValue(settings.RoomTemperature),
-      setFanSpeed: normalizeAtaFanSpeed(settings.SetFanSpeed ?? null),
-      vaneVerticalDirection: normalizeAtaVaneVertical(
-        settings.VaneVerticalDirection ?? null,
-      ),
+      setFanSpeed: normalizeAtaFanSpeed(settings.SetFanSpeed),
+      vaneVerticalDirection: normalizeAtaVaneVertical(settings.VaneVerticalDirection),
       inStandbyMode: parseBool(settings.InStandbyMode),
       capabilities: mergedCapabilities,
     };
@@ -320,8 +304,8 @@ export class MelCloudClient {
         typeof unit.givenDisplayName === "string" ? unit.givenDisplayName : "ATW",
       type: "atw",
       power: parseBool(settings.Power),
-      operationModeZone1: settings.OperationModeZone1 ?? "HeatRoomTemperature",
-      operationStatus: settings.OperationMode ?? "Stop",
+      operationModeZone1: normalizeAtwZoneMode(settings.OperationModeZone1),
+      operationStatus: settings.OperationMode || null,
       setTemperatureZone1: parseFloatValue(settings.SetTemperatureZone1),
       roomTemperatureZone1: parseFloatValue(settings.RoomTemperatureZone1),
       setTankWaterTemperature: parseFloatValue(settings.SetTankWaterTemperature),
@@ -506,3 +490,6 @@ export class MelCloudClient {
     }
   }
 }
+
+export const createMelCloudClient = (log: Logging): MelCloudClient =>
+  new MelCloudClient(log, new HttpClient(new RequestPacer(500), MOBILE_APP_USER_AGENT));
