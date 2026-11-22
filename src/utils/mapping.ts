@@ -183,7 +183,7 @@ export const getAtwActivity = (unit: AtwUnit): HeaterCoolerActivity => {
 };
 
 export const isAtwCoolMode = (mode: string | null): mode is AtwCoolMode =>
-  mode !== null && (ATW_COOL_MODES as readonly string[]).includes(mode);
+  ATW_COOL_MODES.some((coolMode) => coolMode === mode);
 
 /**
  * The zone mode to write for a HEAT or COOL request, or null when the zone is already in that family.

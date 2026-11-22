@@ -263,7 +263,8 @@ const readBuildingList = (context: Record<string, unknown>, key: string): readon
     throw new MelCloudApiError(`MELCloud Home context field "${key}" is not an array.`);
   }
 
-  return value as readonly unknown[];
+  const list: readonly unknown[] = value;
+  return list;
 };
 
 /**
@@ -300,7 +301,8 @@ export const parseUserContext = (body: unknown): ParsedUnits => {
         continue;
       }
 
-      (list as readonly unknown[]).forEach((unit, unitIndex) => {
+      const rawUnits: readonly unknown[] = list;
+      rawUnits.forEach((unit, unitIndex) => {
         const position = `${kind.label} unit ${unitIndex} in building ${buildingIndex}`;
         if (!isRecord(unit) || typeof unit.id !== "string" || unit.id.trim() === "") {
           warnings.push(`Skipped ${position}: missing a string id.`);

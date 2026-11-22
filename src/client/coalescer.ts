@@ -26,14 +26,14 @@ export class WriteCoalescer<TFields extends object> {
   private readonly send: SendFields<TFields>;
   private readonly windowMs: number;
   private readonly deadlineMs: number;
-  private readonly neverTogether: ReadonlySet<keyof TFields>;
+  private readonly neverTogether: ReadonlySet<string>;
   private readonly pending = new Map<string, PendingWrite<TFields>>();
 
   constructor(send: SendFields<TFields>, options: WriteCoalescerOptions<TFields> = {}) {
     this.send = send;
     this.windowMs = options.windowMs ?? DEFAULT_COALESCE_WINDOW_MS;
     this.deadlineMs = options.deadlineMs ?? DEFAULT_WRITE_DEADLINE_MS;
-    this.neverTogether = new Set(options.neverTogether ?? []);
+    this.neverTogether = new Set((options.neverTogether ?? []).map(String));
   }
 
   /** Resolves or rejects with the result of the request that carries these fields. */
@@ -72,7 +72,7 @@ export class WriteCoalescer<TFields extends object> {
   }
 
   private mayMerge(pending: Partial<TFields>, incoming: Partial<TFields>): boolean {
-    const keys = new Set([...Object.keys(pending), ...Object.keys(incoming)] as (keyof TFields)[]);
+    const keys = new Set([...Object.keys(pending), ...Object.keys(incoming)]);
     let exclusive = 0;
     for (const key of keys) {
       if (this.neverTogether.has(key)) {
