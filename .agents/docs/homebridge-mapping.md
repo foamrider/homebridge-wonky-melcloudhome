@@ -23,7 +23,8 @@ AccessoryInformation stays readable.
 ## Writes
 
 - HAP starts the handlers of one HomeKit write in the same tick. The accessory plans all of them together and starts the client calls in one tick; the client sends them as one PUT.
-- The fan speed slider waits until it has been still for 500 ms, so a drag sends one speed.
+- The fan speed slider waits until it has been still for 500 ms, but never more than 1 s after its first move, so a drag sends one speed and a long drag still sends promptly. The batch keeps only the slider's last position.
+- Batches for one accessory are planned one at a time, against the state the previous batch left, so an action made during a slow request is not mistaken for "no change". A batch that cannot be planned within 1.5 s of its first change fails instead of being sent after HomeKit has given up on it.
 - Values are rounded to the unit's step and kept inside the safe range before they are sent.
 - After a successful write, the accessory updates its state at once and asks for a refresh 2 s later. A poll that was requested before the write does not overwrite the new state.
 - A failed write leaves the state unchanged and answers `SERVICE_COMMUNICATION_FAILURE`.

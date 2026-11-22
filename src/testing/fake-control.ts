@@ -20,6 +20,19 @@ export class FakeControl implements UnitControl {
   failure: Error | undefined;
   private burst = 0;
   private burstOpen = false;
+  private gate: Promise<void> | undefined;
+
+  /** Holds every call until the returned function runs, like a slow request. */
+  hold(): () => void {
+    let release = (): void => undefined;
+    this.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return () => {
+      this.gate = undefined;
+      release();
+    };
+  }
 
   setAtaPower(unitId: string, power: boolean, operationMode?: AtaOperationMode): Promise<void> {
     return this.record("setAtaPower", [unitId, power, operationMode]);
@@ -78,7 +91,10 @@ export class FakeControl implements UnitControl {
       });
     }
     this.calls.push({ method, args, burst: this.burst });
-    return this.failure ? Promise.reject(this.failure) : Promise.resolve();
+    if (this.failure) {
+      return Promise.reject(this.failure);
+    }
+    return this.gate ?? Promise.resolve();
   }
 }
 

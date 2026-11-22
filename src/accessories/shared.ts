@@ -27,9 +27,15 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
 type PendingWrite<TChange> = {
   change: TChange;
   done: Promise<void>;
-  /** Sends the batch once no change has arrived for `quietMs`; each call moves the send time. */
+  /** Releases the batch once no change has arrived for `quietMs`, at most MAX_QUIET_MS after the first. */
   sendAfterQuiet(quietMs: number): void;
 };
+
+/** The longest that a quiet window holds a batch after its first change. */
+const MAX_QUIET_MS = 1_000;
+
+/** A batch not planned this long after its first change fails instead of being sent late. */
+export const MAX_PLAN_DELAY_MS = 1_500;
 
 /**
  * Owns the state, reachability, and write lifecycle that ATA and ATW accessories share.
@@ -50,6 +56,8 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   private reachable = true;
   private lastWriteCompletedAt = 0;
   private pendingWrite: PendingWrite<TChange> | undefined;
+  /** Settles when the latest batch has been sent, or has failed. */
+  private lastWrite: Promise<void> = Promise.resolve();
 
   protected constructor(deps: AccessoryDeps<TUnit>, model: string) {
     this.log = deps.log;
@@ -215,6 +223,12 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   // changes queued before the next macrotask belong to one user action and are planned together.
   // A slider drag is a stream of separate writes instead; `quietMs` holds the batch until the
   // stream stops, because the unit can settle on an earlier value when they arrive in a row.
+  //
+  // Batches are planned one at a time, against the state the previous batch left, so an action
+  // made during a slow request is not mistaken for "no change". While a batch waits, later changes
+  // still join it. A batch not planned within MAX_PLAN_DELAY_MS of its first change fails: with the
+  // client's 8 s queue deadline, nothing is then sent after HAP's 10 s write timeout has already
+  // reported the write to HomeKit as failed.
   private queueWrite(change: TChange, quietMs: number): Promise<void> {
     const pending = this.pendingWrite;
     if (pending) {
@@ -225,6 +239,8 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
       return pending.done;
     }
 
+    const firstChangeAt = Date.now();
+    const previous = this.lastWrite;
     let release = (): void => undefined;
     let immediate: NodeJS.Immediate | undefined;
     let timeout: NodeJS.Timeout | undefined;
@@ -233,16 +249,26 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     });
     const next: PendingWrite<TChange> = {
       change: { ...change },
-      done: ready.then(() => {
-        this.pendingWrite = undefined;
-        return this.sendWrite(next.change);
-      }),
+      done: ready
+        .then(() => previous)
+        .then(() => {
+          if (this.pendingWrite === next) {
+            this.pendingWrite = undefined;
+          }
+          if (Date.now() - firstChangeAt > MAX_PLAN_DELAY_MS) {
+            this.log.warn("A HomeKit change to %s was not sent: an earlier change took too long.", this.unit.name);
+            throw this.communicationFailure();
+          }
+          return this.sendWrite(next.change);
+        }),
       sendAfterQuiet: (ms) => {
         clearImmediate(immediate);
         clearTimeout(timeout);
-        timeout = setTimeout(release, ms);
+        const latest = firstChangeAt + MAX_QUIET_MS - Date.now();
+        timeout = setTimeout(release, Math.max(0, Math.min(ms, latest)));
       },
     };
+    this.lastWrite = next.done.catch(() => undefined);
     this.pendingWrite = next;
     if (quietMs > 0) {
       next.sendAfterQuiet(quietMs);

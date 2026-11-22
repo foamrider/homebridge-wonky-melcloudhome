@@ -8,6 +8,7 @@ import type { TestHomebridgeApi } from "../testing/homebridge";
 import { ataCapabilities, ataUnit, createAccessoryHarness, testConfig } from "../testing/units";
 import type { AtaUnit, MelCloudHomeConfig } from "../types";
 import { AtaAccessory, FAN_SLIDER_QUIET_MS } from "./ata";
+import { MAX_PLAN_DELAY_MS } from "./shared";
 
 const setup = (
   unit: AtaUnit = ataUnit(),
@@ -379,6 +380,39 @@ describe("ATA fan", () => {
     assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Five"]]);
   });
 
+  test("dragging the slider through 0 % and back up keeps the AC on", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { fan, C, calls } = setup();
+    const speed = required(fan).getCharacteristic(C.RotationSpeed);
+
+    const writes = [writeCharacteristic(speed, 0)];
+    await settle();
+    t.mock.timers.tick(100);
+    writes.push(writeCharacteristic(speed, 60));
+    await settle();
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    await Promise.all(writes);
+
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Three"]]);
+  });
+
+  test("a long slider drag still sends within 1 s of its first move", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+    const { fan, C, calls } = setup();
+    const speed = required(fan).getCharacteristic(C.RotationSpeed);
+
+    const writes: Array<Promise<void>> = [];
+    for (const percent of [20, 40, 60, 80, 100]) {
+      writes.push(writeCharacteristic(speed, percent));
+      await settle();
+      t.mock.timers.tick(200);
+    }
+    await settle();
+
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Five"]], "sent 1 s after the first move");
+    await Promise.all(writes);
+  });
+
   test("Auto is offered only when the unit has an automatic fan speed", () => {
     const withAuto = setup();
     assert.deepEqual(required(withAuto.fan).getCharacteristic(withAuto.C.TargetFanState).props.validValues, [
@@ -457,5 +491,44 @@ describe("ATA services that config or capabilities disable", () => {
 
     assert.equal(accessory.services.filter((service) => service.UUID === S.Fanv2.UUID).length, 1);
     assert.equal(fan, existingFan);
+  });
+});
+
+describe("ATA writes that overlap a slow request", () => {
+  test("an action made while the previous one is still being sent is planned against its result", async () => {
+    const { heaterCooler, C, client, calls } = setup(ataUnit({ operationMode: "Heat" }));
+    const release = client.hold();
+    const target = heaterCooler.getCharacteristic(C.TargetHeaterCoolerState);
+
+    const cool = writeCharacteristic(target, C.TargetHeaterCoolerState.COOL);
+    await settle();
+    const heat = writeCharacteristic(target, C.TargetHeaterCoolerState.HEAT);
+    await settle();
+    assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"]], "the second action waits");
+
+    release();
+    await Promise.all([cool, heat]);
+    assert.deepEqual(calls(), [
+      ["setAtaMode", "ata-1", "Cool"],
+      ["setAtaMode", "ata-1", "Heat"],
+    ]);
+  });
+
+  test("an action that waits too long behind a slow one fails and is never sent", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
+    const { heaterCooler, C, api, client, calls } = setup(ataUnit({ operationMode: "Heat" }));
+    const release = client.hold();
+    const target = heaterCooler.getCharacteristic(C.TargetHeaterCoolerState);
+
+    const cool = writeCharacteristic(target, C.TargetHeaterCoolerState.COOL);
+    await settle();
+    const heat = hapStatusOf(writeCharacteristic(target, C.TargetHeaterCoolerState.HEAT));
+    await settle();
+    t.mock.timers.tick(MAX_PLAN_DELAY_MS + 1);
+    release();
+
+    await cool;
+    assert.equal(await heat, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"]]);
   });
 });

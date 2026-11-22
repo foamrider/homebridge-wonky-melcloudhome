@@ -29,8 +29,8 @@ type AtaChange = {
   target?: HeaterCoolerTarget;
   heatingThreshold?: number;
   coolingThreshold?: number;
-  /** A numbered speed from RotationSpeed. */
-  fanSpeed?: AtaFanSpeed;
+  /** The last RotationSpeed position, in percent; a later position replaces an earlier one. */
+  rotationSpeed?: number;
   fanMode?: "auto" | "manual";
   swing?: boolean;
   standby?: boolean;
@@ -145,8 +145,12 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     const patch: Partial<AtaUnit> = {};
 
     const mode = change.target ? getAtaModeForTarget(change.target) : this.unit.operationMode;
-    // A numbered speed while the unit is off powers it on, in the same request as the speed.
-    const power = change.power ?? (change.fanSpeed && !this.unit.power ? true : undefined);
+    // The slider position implies power: 0 % turns the unit off, and a speed turns an off unit on
+    // in the same request. An Active write in the same batch wins.
+    const rotation = change.rotationSpeed;
+    const sliderPower =
+      rotation === undefined ? undefined : rotation > 0 ? (this.unit.power ? undefined : true) : false;
+    const power = change.power ?? sliderPower;
 
     if (power === true) {
       // A power-on without the mode can fault multi-split outdoor units.
@@ -174,7 +178,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       patch.setTemperature = temperature;
     }
 
-    const fanSpeed = this.requestedFanSpeed(change);
+    const fanSpeed = power === false ? undefined : this.requestedFanSpeed(change);
     if (fanSpeed !== undefined) {
       calls.push(() => this.client.setAtaFanSpeed(id, fanSpeed));
       patch.setFanSpeed = fanSpeed;
@@ -253,12 +257,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       fanService
         .getCharacteristic(Characteristic.RotationSpeed)
         .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
-      (value) => {
-        const percent = Number(value);
-        return percent > 0
-          ? { fanSpeed: getFanSpeedForPercent(percent, this.fanSpeeds) }
-          : { power: false };
-      },
+      (value) => ({ rotationSpeed: Number(value) }),
       FAN_SLIDER_QUIET_MS,
     );
 
@@ -295,8 +294,8 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     if (change.fanMode === "auto") {
       return "Auto";
     }
-    if (change.fanSpeed) {
-      return change.fanSpeed;
+    if (change.rotationSpeed !== undefined && change.rotationSpeed > 0) {
+      return getFanSpeedForPercent(change.rotationSpeed, this.fanSpeeds);
     }
     const isManual = this.fanSpeeds.some((speed) => speed === this.unit.setFanSpeed);
     if (change.fanMode === "manual" && !isManual) {
