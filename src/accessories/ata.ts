@@ -266,7 +266,12 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       fanService
         .getCharacteristic(Characteristic.RotationSpeed)
         .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
-      (value) => ({ rotationSpeed: Number(value), fanMode: "manual" }),
+      // A slider move also settles power against an earlier Active write in the same batch:
+      // 0 % is off, and any other position lets the position decide.
+      (value) => {
+        const rotationSpeed = Number(value);
+        return { rotationSpeed, fanMode: "manual", power: rotationSpeed > 0 ? undefined : false };
+      },
       FAN_SLIDER_QUIET_MS,
     );
 

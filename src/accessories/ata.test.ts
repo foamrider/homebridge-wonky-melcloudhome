@@ -544,6 +544,40 @@ describe("ATA writes that overlap a slow request", () => {
     ]);
   });
 
+  test("in one pending batch, the later of fan off and a slider move wins", async (t) => {
+    const cases: Array<[first: "off" | "slider", expected: unknown[][]]> = [
+      ["off", [["setAtaFanSpeed", "ata-1", "Three"]]],
+      ["slider", [["setAtaPower", "ata-1", false, undefined]]],
+    ];
+    for (const [first, expected] of cases) {
+      await t.test(`${first} first`, async (t) => {
+        t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+        const { heaterCooler, fan, C, client, calls } = setup();
+        const fanService = required(fan);
+        const off = () => writeCharacteristic(fanService.getCharacteristic(C.Active), C.Active.INACTIVE);
+        const slider = () => writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), 60);
+        const release = client.hold();
+        const mode = writeCharacteristic(
+          heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+          C.TargetHeaterCoolerState.COOL,
+        );
+        await settle();
+
+        const writes = [first === "off" ? off() : slider()];
+        await settle();
+        t.mock.timers.tick(100);
+        writes.push(first === "off" ? slider() : off());
+        await settle();
+        release();
+        await mode;
+        t.mock.timers.tick(1_000);
+        await Promise.all(writes);
+
+        assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"], ...expected]);
+      });
+    }
+  });
+
   test("in one pending batch, the later of Auto and a slider move wins", async (t) => {
     const cases: Array<[first: "auto" | "slider", expected: AtaFanSpeed]> = [
       ["auto", "Three"],
