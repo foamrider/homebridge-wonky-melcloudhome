@@ -146,8 +146,9 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
 
     const mode = change.target ? getAtaModeForTarget(change.target) : this.unit.operationMode;
     // The slider position implies power: 0 % turns the unit off, and a speed turns an off unit on
-    // in the same request. An Active write in the same batch wins.
-    const rotation = change.rotationSpeed;
+    // in the same request. An Active write in the same batch wins, and an explicit Auto discards
+    // the position altogether, including the power it implies.
+    const rotation = change.fanMode === "auto" ? undefined : change.rotationSpeed;
     const sliderPower =
       rotation === undefined ? undefined : rotation > 0 ? (this.unit.power ? undefined : true) : false;
     const power = change.power ?? sliderPower;

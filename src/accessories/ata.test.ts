@@ -598,21 +598,25 @@ describe("ATA writes that overlap a slow request", () => {
 
   test("in one HomeKit write, an explicit Auto wins over a slider position, whatever the order", async (t) => {
     for (const order of ["auto first", "speed first"] as const) {
-      await t.test(order, async (t) => {
-        t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
-        const { fan, C, calls } = setup();
-        const fanService = required(fan);
-        const auto = () =>
-          writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO);
-        const speed = () => writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), 60);
+      for (const power of [true, false]) {
+        for (const percent of [0, 60]) {
+          await t.test(`${order}, unit ${power ? "on" : "off"}, slider ${percent} %`, async (t) => {
+            t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+            const { fan, C, calls } = setup(ataUnit({ power }));
+            const fanService = required(fan);
+            const auto = () =>
+              writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO);
+            const speed = () => writeCharacteristic(fanService.getCharacteristic(C.RotationSpeed), percent);
 
-        const writes = order === "auto first" ? [auto(), speed()] : [speed(), auto()];
-        await settle();
-        t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
-        await Promise.all(writes);
+            const writes = order === "auto first" ? [auto(), speed()] : [speed(), auto()];
+            await settle();
+            t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+            await Promise.all(writes);
 
-        assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
-      });
+            assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
+          });
+        }
+      }
     }
   });
 
