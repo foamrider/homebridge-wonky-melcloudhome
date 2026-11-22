@@ -326,7 +326,7 @@ describe("ATA fan", () => {
   });
 
   test("RotationSpeed maps only to the unit's numbered speeds", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const { fan, C, calls } = setup(ataUnit({ capabilities: ataCapabilities({ numberOfFanSpeeds: 3 }) }));
     const speed = required(fan).getCharacteristic(C.RotationSpeed);
 
@@ -340,7 +340,7 @@ describe("ATA fan", () => {
   });
 
   test("fan power is unit power", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const cases: Array<[power: boolean, write: "active" | "speed", value: number, expected: unknown[][]]> = [
       [true, "active", 0, [["setAtaPower", "ata-1", false, undefined]]],
       [false, "active", 1, [["setAtaPower", "ata-1", true, "Cool"]]],
@@ -362,7 +362,7 @@ describe("ATA fan", () => {
   });
 
   test("a slider drag sends only the speed where the slider stops", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const { fan, C, calls } = setup();
     const speed = required(fan).getCharacteristic(C.RotationSpeed);
 
@@ -381,7 +381,7 @@ describe("ATA fan", () => {
   });
 
   test("dragging the slider through 0 % and back up keeps the AC on", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     const { fan, C, calls } = setup();
     const speed = required(fan).getCharacteristic(C.RotationSpeed);
 
@@ -511,6 +511,36 @@ describe("ATA writes that overlap a slow request", () => {
     assert.deepEqual(calls(), [
       ["setAtaMode", "ata-1", "Cool"],
       ["setAtaMode", "ata-1", "Heat"],
+    ]);
+  });
+
+  test("a slider move made while an earlier write is running still waits for the slider to be still", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+    const { heaterCooler, fan, C, client, calls } = setup();
+    const release = client.hold();
+    const mode = writeCharacteristic(
+      heaterCooler.getCharacteristic(C.TargetHeaterCoolerState),
+      C.TargetHeaterCoolerState.COOL,
+    );
+    await settle();
+    const speed = required(fan).getCharacteristic(C.RotationSpeed);
+
+    const first = writeCharacteristic(speed, 20);
+    await settle();
+    t.mock.timers.tick(600);
+    const second = writeCharacteristic(speed, 60);
+    await settle();
+    t.mock.timers.tick(100);
+    release();
+    await mode;
+    await settle();
+    assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"]], "the slider moved 100 ms ago");
+
+    t.mock.timers.tick(300);
+    await Promise.all([first, second]);
+    assert.deepEqual(calls(), [
+      ["setAtaMode", "ata-1", "Cool"],
+      ["setAtaFanSpeed", "ata-1", "Three"],
     ]);
   });
 

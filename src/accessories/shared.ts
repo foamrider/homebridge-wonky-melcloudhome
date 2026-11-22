@@ -27,8 +27,8 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
 type PendingWrite<TChange> = {
   change: TChange;
   done: Promise<void>;
-  /** Releases the batch once no change has arrived for `quietMs`, at most MAX_QUIET_MS after the first. */
-  sendAfterQuiet(quietMs: number): void;
+  /** Holds the batch until no change has arrived for `quietMs`, at most MAX_QUIET_MS after the first. */
+  extendQuiet(quietMs: number): void;
 };
 
 /** The longest that a quiet window holds a batch after its first change. */
@@ -228,14 +228,14 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   // made during a slow request is not mistaken for "no change". While a batch waits, later changes
   // still join it. A batch still unplanned MAX_PLAN_DELAY_MS after its first change fails at that
   // moment and leaves the queue position to a new batch, so a later action gets its own budget.
-  // With the client's 8 s queue deadline, nothing is sent after HAP's 10 s write timeout has
+  // With the client's 6.5 s queue deadline, nothing is sent after HAP's 9 s write timeout has
   // already reported the write to HomeKit as failed.
   private queueWrite(change: TChange, quietMs: number): Promise<void> {
     const pending = this.pendingWrite;
     if (pending) {
       Object.assign(pending.change, change);
       if (quietMs > 0) {
-        pending.sendAfterQuiet(quietMs);
+        pending.extendQuiet(quietMs);
       }
       return pending.done;
     }
@@ -248,23 +248,25 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
       resolveDone = resolve;
       rejectDone = reject;
     });
-    let release = (): void => undefined;
-    const ready = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let immediate: NodeJS.Immediate | undefined;
-    let quietTimer: NodeJS.Timeout | undefined;
+    let quietUntil = 0;
     let expired = false;
 
     const next: PendingWrite<TChange> = {
       change: { ...change },
       done,
-      sendAfterQuiet: (ms) => {
-        clearImmediate(immediate);
-        clearTimeout(quietTimer);
-        const latest = firstChangeAt + MAX_QUIET_MS - Date.now();
-        quietTimer = setTimeout(release, Math.max(0, Math.min(ms, latest)));
+      extendQuiet: (ms) => {
+        quietUntil = Math.min(Date.now() + ms, firstChangeAt + MAX_QUIET_MS);
       },
+    };
+    if (quietMs > 0) {
+      next.extendQuiet(quietMs);
+    }
+
+    // Re-reads the deadline after each wait, because a change that arrived meanwhile moves it.
+    const waitForQuiet = async (): Promise<void> => {
+      for (let wait = quietUntil - Date.now(); wait > 0 && !expired; wait = quietUntil - Date.now()) {
+        await new Promise<void>((resolve) => setTimeout(resolve, wait));
+      }
     };
 
     const expiry = setTimeout(() => {
@@ -278,8 +280,9 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
     // Resolves when this batch no longer holds up the next one, and never rejects: an expired
     // batch sends nothing, so the next batch still waits for the one before it.
-    this.lastWrite = ready
+    this.lastWrite = new Promise<void>((resolve) => setImmediate(resolve))
       .then(() => previous)
+      .then(waitForQuiet)
       .then(async () => {
         clearTimeout(expiry);
         if (this.pendingWrite === next) {
@@ -297,11 +300,6 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
       });
 
     this.pendingWrite = next;
-    if (quietMs > 0) {
-      next.sendAfterQuiet(quietMs);
-    } else {
-      immediate = setImmediate(release);
-    }
     return done;
   }
 
