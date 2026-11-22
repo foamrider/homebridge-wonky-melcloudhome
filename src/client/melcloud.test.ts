@@ -21,7 +21,7 @@ import {
   FakeMelCloud,
 } from "../testing/fake-melcloud";
 import { createTestLog } from "../testing/logging";
-import { HttpClient } from "../utils/http";
+import { HttpClient, type FetchFunction } from "../utils/http";
 import { RequestPacer } from "../utils/pacer";
 
 const PAR = "POST auth.melcloudhome.com/connect/par";
@@ -428,6 +428,23 @@ describe("getWebSocketHash", () => {
 
     assert.equal(await client.getWebSocketHash(), "ws-hash");
     assert.equal(server.requestsTo(HASH)[0]?.headers.get("authorization"), "Bearer access-2");
+  });
+
+  test("a stalled push credential request does not hold up control writes", { timeout: 2_000 }, async () => {
+    const server = new FakeMelCloud();
+    const hashHost = new URL(WS_HASH_URL).host;
+    const fetch: FetchFunction = (input, init) =>
+      new URL(input).host === hashHost ? new Promise<Response>(() => undefined) : server.fetch(input, init);
+    const { log } = createTestLog();
+    const http = new HttpClient(new RequestPacer(0), MOBILE_APP_USER_AGENT, { fetch });
+    const pushHttp = new HttpClient(new RequestPacer(0), MOBILE_APP_USER_AGENT, { fetch });
+    const client = new MelCloudClient(log, http, { coalesceWindowMs: 0, pushHttp });
+    await client.login(FAKE_EMAIL, FAKE_PASSWORD);
+
+    void client.getWebSocketHash().catch(() => undefined);
+    await client.setAtaPower("unit-a", false);
+
+    assert.equal(server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/ataunit/unit-a").length, 1);
   });
 
   const failures = [

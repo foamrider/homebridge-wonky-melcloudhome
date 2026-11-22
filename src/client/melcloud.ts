@@ -90,7 +90,12 @@ export type MelCloudClientOptions = {
   coalesceWindowMs?: number;
   /** Time a control write may wait before it is sent. */
   writeDeadlineMs?: number;
+  /** HTTP client for the push credential request. Defaults to the API client. */
+  pushHttp?: HttpClient;
 };
+
+/** The push credential comes from a separate, optional service, so it must fail fast. */
+const PUSH_HASH_TIMEOUT_MS = 5_000;
 
 const parseApiJson = (response: HttpResponse, context: string): unknown => {
   try {
@@ -145,6 +150,7 @@ const assertApiResponse = (response: HttpResponse): void => {
 export class MelCloudClient implements UnitControl, MelCloudSession {
   private readonly log: Logging;
   private readonly http: HttpClient;
+  private readonly pushHttp: HttpClient;
   private readonly auth: MelCloudAuth;
   private readonly ataWrites: WriteCoalescer<AtaUpdatePayload>;
   private readonly atwWrites: WriteCoalescer<AtwUpdatePayload>;
@@ -153,6 +159,7 @@ export class MelCloudClient implements UnitControl, MelCloudSession {
   constructor(log: Logging, http: HttpClient, options: MelCloudClientOptions = {}) {
     this.log = log;
     this.http = http;
+    this.pushHttp = options.pushHttp ?? http;
     this.auth = new MelCloudAuth(log, http);
     const coalescerOptions = { windowMs: options.coalesceWindowMs, deadlineMs: options.writeDeadlineMs };
     this.ataWrites = new WriteCoalescer<AtaUpdatePayload>(
@@ -248,7 +255,7 @@ export class MelCloudClient implements UnitControl, MelCloudSession {
       );
     }
 
-    const response = await this.http.request({
+    const response = await this.pushHttp.request({
       method: "GET",
       url: WS_HASH_URL,
       headers: {
@@ -318,5 +325,11 @@ export class MelCloudClient implements UnitControl, MelCloudSession {
   }
 }
 
+// The push credential request has its own queue, so a stalled push service never holds up the
+// control writes behind it in the API queue.
 export const createMelCloudClient = (log: Logging): MelCloudClient =>
-  new MelCloudClient(log, new HttpClient(new RequestPacer(500), MOBILE_APP_USER_AGENT));
+  new MelCloudClient(log, new HttpClient(new RequestPacer(500), MOBILE_APP_USER_AGENT), {
+    pushHttp: new HttpClient(new RequestPacer(0), MOBILE_APP_USER_AGENT, {
+      timeoutMs: PUSH_HASH_TIMEOUT_MS,
+    }),
+  });
