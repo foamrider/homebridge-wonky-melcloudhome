@@ -333,3 +333,19 @@ test("partial context polls preserve explicitly reported fan capabilities", asyn
   assert.equal(body.power, false);
   assert.equal(body.setFanSpeed, null);
 });
+
+
+test("late fan creation retains explicit swing flags omitted by a partial poll", async (t) => {
+  const initial = context();
+  const unit = required(required(initial.buildings[0], "building").airToAirUnits[0], "unit");
+  Object.assign(unit.capabilities, { numberOfFanSpeeds: 0, hasSwing: false, hasAirDirection: false });
+  const { server, api, accessory } = await startPlatform(t, initial);
+  assert.equal(accessory("ata-1").getService(api.hap.Service.Fanv2), undefined);
+  const partial = context();
+  required(required(partial.buildings[0], "building").airToAirUnits[0], "unit").capabilities.numberOfFanSpeeds = 2;
+  server.context = partial;
+  t.mock.timers.tick(60_000);
+  await flush();
+  const fan = service(accessory("ata-1"), accessory("ata-1").getService(api.hap.Service.Fanv2));
+  assert.equal(fan.testCharacteristic(api.hap.Characteristic.SwingMode), false);
+});

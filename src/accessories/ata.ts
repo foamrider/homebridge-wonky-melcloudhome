@@ -89,8 +89,10 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
 
   override update(unit: AtaUnit, fetchedAt: number): void {
     const capabilities = { ...unit.capabilities };
-    if (unit.unreportedFanCapabilities?.includes("hasAutomaticFanSpeed")) {
-      capabilities.hasAutomaticFanSpeed = this.unit.capabilities.hasAutomaticFanSpeed;
+    for (const field of ["hasAutomaticFanSpeed", "hasSwing", "hasAirDirection"] as const) {
+      if (unit.unreportedFanCapabilities?.includes(field)) {
+        capabilities[field] = this.unit.capabilities[field];
+      }
     }
     if (unit.unreportedFanCapabilities?.includes("numberOfFanSpeeds")) {
       capabilities.numberOfFanSpeeds = this.unit.capabilities.numberOfFanSpeeds;
