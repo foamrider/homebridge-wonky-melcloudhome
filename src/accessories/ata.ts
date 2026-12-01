@@ -230,11 +230,12 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     let fanSpeed: AtaFanSpeed | undefined;
     let manual = this.lastManualSpeed ?? this.fanSpeeds[Math.ceil(this.fanSpeeds.length / 2) - 1];
     let currentSpeed = this.unit.setFanSpeed;
-    const lastSlider = writes.findLastIndex((write) => write.rotationSpeed !== undefined);
+    const lastSliderAction = writes.findLastIndex((write) =>
+      write.rotationSpeed !== undefined || write.fanMode === "auto" || write.fanActive === false || write.power === false);
     for (const [index, original] of writes.entries()) {
-      // A drag has one final position. Discard both speed and implied power from older
-      // positions, while retaining explicit climate and fan fields from those writes.
-      const write = index < lastSlider
+      // Later slider, Auto, or Off actions supersede an earlier slider as a whole.
+      // Keep independent climate and fan fields from the earlier writes.
+      const write = index < lastSliderAction
         ? { ...original, rotationSpeed: undefined, rotationAuto: undefined }
         : original;
       const auto = write.fanMode === "auto" || (write.fanActive === false && write.fanAuto);

@@ -1120,3 +1120,30 @@ describe("final slider position", () => {
     assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"]]);
   });
 });
+
+
+test("Auto after a positive slider never retains its implied power-on", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const operationMode of ["Cool", null] as const) {
+    const { fan, C, calls } = setup(ataUnit({ power: false, operationMode }));
+    const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+    await settle();
+    const auto = writeCharacteristic(required(fan).getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO);
+    await settle();
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    await Promise.all([slider, auto]);
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
+  }
+});
+
+test("without Auto, a later Fan Off discards the pending slider speed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { fan, C, calls } = setup(ataUnit({ setFanSpeed: "One", capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+  const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+  await settle();
+  const off = writeCharacteristic(required(fan).getCharacteristic(C.Active), 0);
+  await settle();
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await Promise.all([slider, off]);
+  assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+});
