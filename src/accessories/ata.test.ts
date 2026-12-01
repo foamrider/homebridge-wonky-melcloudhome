@@ -1298,3 +1298,15 @@ test("fan metadata changes announce configuration, unchanged polls do not", () =
   handler.update(changed, Date.now());
   assert.equal(events, 0);
 });
+
+
+test("restored fan metadata changes are announced during handler construction", () => {
+  const cached = setup();
+  let events = 0;
+  required(cached.fan).on("service-configurationChange", () => { events += 1; });
+  const restored = setup(ataUnit({ capabilities: ataCapabilities({ numberOfFanSpeeds: 2, hasAutomaticFanSpeed: false }) }), testConfig(), cached);
+  assert.equal(restored.fan, cached.fan);
+  assert.ok(events > 0);
+  assert.deepEqual(required(restored.fan).getCharacteristic(restored.C.TargetFanState).props.validValues, [restored.C.TargetFanState.MANUAL]);
+  assert.equal(required(restored.fan).getCharacteristic(restored.C.RotationSpeed).props.minStep, 50);
+});

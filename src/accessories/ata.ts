@@ -379,17 +379,11 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       ({ fanActive: value === Characteristic.Active.ACTIVE, fanAuto: this.hasAutoFan }),
     );
     this.bind(
-      fanService.getCharacteristic(Characteristic.TargetFanState).setProps({
-        validValues: this.hasAutoFan
-          ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
-          : [Characteristic.TargetFanState.MANUAL],
-      }),
+      fanService.getCharacteristic(Characteristic.TargetFanState),
       (value) => ({ fanMode: this.hasAutoFan && value === Characteristic.TargetFanState.AUTO ? "auto" : "manual" }),
     );
     this.bind(
-      fanService
-        .getCharacteristic(Characteristic.RotationSpeed)
-        .setProps({ minValue: 0, maxValue: 100, minStep: 100 / this.fanSpeeds.length }),
+      fanService.getCharacteristic(Characteristic.RotationSpeed),
       (value) => ({ rotationSpeed: Number(value), rotationAuto: this.hasAutoFan }),
       FAN_SLIDER_QUIET_MS,
     );
