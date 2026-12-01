@@ -15,7 +15,7 @@ The authentication and API patterns are based on the [andrew-blake/melcloudhome]
 
 ### Air-to-Air (ATA)
 - **HeaterCooler**: power, mode (heat, cool, auto), target temperature, and room temperature. Temperature ranges and steps (0.5 °C or 1 °C) come from the unit. Dry mode shows as cool, fan mode as auto.
-- **Fan** (optional): fan speed with one slider step per real speed, auto fan speed when the unit has it, and swing for the vertical vane. The fan's power switch is the AC's power: turning the fan off turns the AC off.
+- **Fan** (optional): fan speed with one slider step per real speed (`20%`–`100%` for 5 speeds, where `20%` is Silent), auto fan speed when the unit has it, and swing for the vertical vane. On units with automatic fan speed, setting the fan to `0%` or turning the fan tile off switches to Auto without turning off the AC (use the climate tile for AC power); on units without automatic fan speed, turning the fan off turns the AC off.
 - **Standby switch** (optional): toggles standby mode.
 
 ### Air-to-Water (ATW)
@@ -101,7 +101,7 @@ Tests use Node's built-in test runner and never contact MELCloud Home. CI runs t
 ## Upgrading From Earlier Versions
 
 - Node.js 22.12 or later is now required.
-- The fan tile's power switch now turns the AC off and on.
+- On units with automatic fan speed, setting the fan tile off or to `0%` switches the fan to Auto (and shows the fan tile as off) instead of turning the AC off; on units without automatic fan speed, the fan tile's power switch turns the AC off and on.
 - The hot water target temperature now works across 40 to 60 °C.
 - Choosing heat on an ATW zone no longer switches a weather-curve or flow-temperature zone to room-temperature mode.
 - Services for options that are turned off are removed from HomeKit.

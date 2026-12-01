@@ -25,7 +25,7 @@ AccessoryInformation stays readable.
 - HAP starts the handlers of one HomeKit write in the same tick. The accessory plans all of them together and starts the client calls in one tick; the client sends them as one PUT.
 - The fan speed slider waits until it has been still for 500 ms, but never more than 1 s after its first move, so a drag sends one speed and a long drag still sends promptly. The batch keeps only the slider's last position.
 - Batches for one accessory are planned one at a time, against the state the previous batch left, so an action made during a slow request is not mistaken for "no change". A batch still unplanned 1.5 s after its first change fails at that moment instead of being sent after HomeKit has given up on it, and a later action starts a new batch with its own 1.5 s.
-- Within one HomeKit write (a scene, or Siri setting several characteristics), explicit Active and fan mode values win over the fan slider, whatever the order. Across separate actions in one batch the later one wins: a slider move replaces Active and fan mode values from an earlier write, and Auto replaces an earlier slider position. Each pending field remembers the write it came from.
+- Within one HomeKit write (a scene, or Siri setting several characteristics), explicit Active and fan mode values win over the fan slider, whatever the order. Across separate actions in one batch the later one wins: a slider move replaces Active and fan mode values from an earlier write, and Auto replaces an earlier slider position. The queue retains up to 128 complete HomeKit writes per batch. It resolves conflicts within each write before combining the writes in order, and rejects additional writes when that bound is reached.
 - Values are rounded to the unit's step and kept inside the safe range before they are sent.
 - After a successful write, the accessory updates its state at once and asks for a refresh 2 s later. A poll that was requested before the write does not overwrite the new state.
 - A failed write leaves the state unchanged and answers `SERVICE_COMMUNICATION_FAILURE`.
@@ -34,16 +34,17 @@ AccessoryInformation stays readable.
 ## Air-to-air (ATA)
 
 HeaterCooler:
-- `Active` is unit power. A power-on carries the current mode.
+- `Active` is unit power. A power-on carries the current mode. If no mode is known and the write supplies no target mode, it fails without sending a command.
 - `TargetHeaterCoolerState`: Heat is HEAT; Cool and Dry are COOL; Automatic, Fan, and unknown modes are AUTO. Valid values come from `hasHeatOperationMode`, `hasCoolOperationMode`, and `hasAutoOperationMode`.
 - `CurrentHeaterCoolerState` is inferred, because MELCloud Home reports no compressor state: off is INACTIVE; Heat is HEATING below the setpoint; Cool and Dry are COOLING above it; Automatic uses a 0.5 °C dead band; everything else is IDLE.
 - Thresholds: the heating threshold covers the Heat and Automatic ranges, the cooling threshold the Cool/Dry and Automatic ranges. The step is 0.5 °C with `hasHalfDegreeIncrements`, otherwise 1 °C. A write uses the threshold of the current mode; in Automatic, two thresholds in one write send their midpoint.
 - Ranges use the capability values only when they lie inside the safe envelope: Heat 10 to 31 °C, other modes 16 to 31 °C.
 
 Fanv2 (with `enableFan` and `numberOfFanSpeeds` > 0):
-- `Active` is unit power: off turns the AC off, on turns it on with its current mode.
-- `RotationSpeed` has one step per real speed (100 / N) and maps to `One` to `N`. 0 % turns the AC off. A speed while the AC is off turns it on with mode and speed in one request.
-- `TargetFanState` AUTO is offered only with `hasAutomaticFanSpeed`. In Auto, `RotationSpeed` shows the last manual speed, and Manual resumes it.
+- `RotationSpeed` has one step per numbered speed (100 / N) and maps to `One` to `N` (on 5-speed units, `20 %` is `One` / Silent and `40 %`–`100 %` are `Two`–`Five`). Selecting a manual speed while the AC is off turns the AC on with mode and speed in one request.
+- On units with `hasAutomaticFanSpeed`: `Active = INACTIVE` and `RotationSpeed = 0 %` set `setFanSpeed` to `Auto` and never turn the AC off (AC power stays on `HeaterCooler`). In `Auto`, the fan shows `Active = INACTIVE`, `RotationSpeed = 0 %`, and `TargetFanState = AUTO`; turning the fan on or switching `TargetFanState` to `MANUAL` resumes the last manual speed (and turns an off AC on if `Active` was turned on).
+- Auto support, manual speed count, and allowed fan modes follow the latest explicit capability report. Swing capability flags are retained across partial polls and applied when the fan service is created; changing them after creation requires a Homebridge restart. Later responses that omit or invalidate these fields retain the previous report; the initial response still uses defaults when needed. A later, separate Auto selection survives an earlier queued AC power-off; AC power-off in the same HomeKit write suppresses fan speed changes. A Manual selection preserves a compatible pending numbered slider speed.
+- On units without `hasAutomaticFanSpeed`: `TargetFanState` allows only `MANUAL`, `Active` mirrors unit power, and `0 %` turns the AC off.
 - `SwingMode` (with `enableSwing` and `hasSwing` or `hasAirDirection`): on sets the vertical vane to `Swing`, off sets it to `Auto`.
 
 Switch `Standby` (with `enableStandby` and `hasStandby`): `inStandbyMode`.

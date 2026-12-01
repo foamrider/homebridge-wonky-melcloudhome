@@ -217,8 +217,20 @@ export const parseAtwCapabilities = (
 
 export const parseAtaUnit = (id: string, raw: Record<string, unknown>): AtaUnit => {
   const settings = parseSettings(raw.settings);
+  const capabilities = isRecord(raw.capabilities) ? raw.capabilities : {};
+  const unreportedFanCapabilities: Array<"hasAutomaticFanSpeed" | "numberOfFanSpeeds" | "hasSwing" | "hasAirDirection"> = [];
+  for (const field of ["hasAutomaticFanSpeed", "hasSwing", "hasAirDirection"] as const) {
+    if (parseBoolOr(capabilities[field], true) !== parseBoolOr(capabilities[field], false)) {
+      unreportedFanCapabilities.push(field);
+    }
+  }
+  const count = parseFloatValue(capabilities.numberOfFanSpeeds);
+  if (count === null || !Number.isInteger(count) || count < 0 || count > 5) {
+    unreportedFanCapabilities.push("numberOfFanSpeeds");
+  }
 
   return {
+    unreportedFanCapabilities,
     id,
     name: sanitizeUnitName(raw.givenDisplayName, "Air-to-Air"),
     type: "ata",
