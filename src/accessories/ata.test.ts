@@ -1147,3 +1147,30 @@ test("without Auto, a later Fan Off discards the pending slider speed", async (t
   await Promise.all([slider, off]);
   assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
 });
+
+
+test("paired fan drag writes cancel fan power but preserve independent climate power", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const operationMode of ["Cool", null] as const) {
+    for (const climateOn of [false, true]) {
+      if (climateOn && operationMode === null) {
+        continue;
+      }
+      const { heaterCooler, fan, C, calls } = setup(ataUnit({ power: false, operationMode }));
+      const writes = [
+        writeCharacteristic(required(fan).getCharacteristic(C.Active), 1),
+        writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60),
+      ];
+      if (climateOn) {
+        writes.push(writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 1));
+      }
+      await settle();
+      writes.push(writeCharacteristic(required(fan).getCharacteristic(C.Active), 0));
+      writes.push(writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0));
+      await settle();
+      t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+      await Promise.all(writes);
+      assert.deepEqual(calls(), [...(climateOn ? [["setAtaPower", "ata-1", true, "Cool"]] : []), ["setAtaFanSpeed", "ata-1", "Auto"]]);
+    }
+  }
+});

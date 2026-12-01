@@ -226,7 +226,8 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   // Resolve same-write conflicts before combining separate actions. A suppressed slider
   // must never acquire the meaning or power intent of a later Manual selection.
   private resolveFanWrites(writes: ReadonlyArray<AtaChange>): { power?: boolean; fanSpeed?: AtaFanSpeed } {
-    let power: boolean | undefined;
+    let climatePower: boolean | undefined;
+    let fanPower: boolean | undefined;
     let fanSpeed: AtaFanSpeed | undefined;
     let manual = this.lastManualSpeed ?? this.fanSpeeds[Math.ceil(this.fanSpeeds.length / 2) - 1];
     let currentSpeed = this.unit.setFanSpeed;
@@ -263,8 +264,14 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
           nextSpeed = "Auto";
         }
       }
-      if (nextPower !== undefined) {
-        power = nextPower;
+      if (write.power !== undefined) {
+        climatePower = write.power;
+        fanPower = undefined;
+      } else if (nextPower !== undefined) {
+        fanPower = nextPower;
+      } else if (auto || (write.rotationSpeed === 0 && write.rotationAuto && !manualOn && write.fanMode !== "manual")) {
+        // Auto cancels power implied by an earlier fan action, but never climate power.
+        fanPower = undefined;
       }
       if (nextSpeed !== undefined) {
         fanSpeed = nextSpeed;
@@ -274,7 +281,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
         }
       }
     }
-    return { power, fanSpeed };
+    return { power: fanPower ?? climatePower, fanSpeed };
   }
 
   private configureHeaterCooler(): void {
