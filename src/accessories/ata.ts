@@ -255,7 +255,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   private resolveFanWrites(writes: ReadonlyArray<AtaChange>): { power?: boolean; fanSpeed?: AtaFanSpeed; explicitPowerOn: boolean } {
     let climatePower: boolean | undefined;
     let fanPower: boolean | undefined;
-    let fanPowerExplicit = false;
+    let explicitPowerOn = false;
     let fanSpeed: AtaFanSpeed | undefined;
     let manualUnavailable = false;
     const speeds = this.fanSpeeds;
@@ -305,19 +305,23 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
         }
       }
       if (nextPower === false) {
+        explicitPowerOn = false;
         manualUnavailable = false;
         fanSpeed = undefined;
         currentSpeed = this.unit.setFanSpeed;
+      }
+      if (nextPower !== false && (write.power === true || (write.fanActive === true && !write.fanAuto))) {
+        explicitPowerOn = true;
       }
       if (write.power !== undefined) {
         climatePower = write.power;
         fanPower = undefined;
       } else if (nextPower !== undefined) {
         fanPower = nextPower;
-        fanPowerExplicit = write.fanActive === true && !write.fanAuto;
       } else if (auto || (write.rotationSpeed === 0 && write.rotationAuto && !manualOn && write.fanMode !== "manual")) {
         // Auto cancels power implied by an earlier fan action, but never climate power.
         fanPower = undefined;
+        explicitPowerOn = climatePower === true;
       }
       if (nextSpeed !== undefined) {
         if (nextSpeed === "Auto") {
@@ -333,7 +337,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     if (manualUnavailable) {
       throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
-    return { power: fanPower ?? climatePower, fanSpeed, explicitPowerOn: fanPower !== undefined ? fanPowerExplicit : climatePower === true };
+    return { power: fanPower ?? climatePower, fanSpeed, explicitPowerOn };
   }
 
   private configureHeaterCooler(): void {

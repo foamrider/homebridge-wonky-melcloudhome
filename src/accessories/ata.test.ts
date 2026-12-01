@@ -1326,3 +1326,18 @@ test("the first positive speed count creates one working fan service", async (t)
   await writeSlider(t, fan.getCharacteristic(C.RotationSpeed), 100);
   assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Two"]]);
 });
+
+
+test("a later slider preserves an earlier explicit On even when cached power is on", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const climate of [false, true]) {
+    const { heaterCooler, fan, C, calls } = setup(ataUnit({ power: true, operationMode: "Cool", capabilities: ataCapabilities({ hasAutomaticFanSpeed: climate }) }));
+    const writes = [writeCharacteristic((climate ? heaterCooler : required(fan)).getCharacteristic(C.Active), 1), writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 40)];
+    await settle();
+    writes.push(writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60));
+    await settle();
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    await Promise.all(writes);
+    assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Three"]]);
+  }
+});
