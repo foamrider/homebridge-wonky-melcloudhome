@@ -1272,3 +1272,29 @@ test("non-Auto climate On suppresses Fan Off and zero without cancelling an earl
   await Promise.all([slider, ...writes]);
   assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Four"]]);
 });
+
+
+test("later climate Off clears earlier Auto before checking withdrawn support", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { handler, heaterCooler, fan, C, calls } = setup();
+  const writes = [writeCharacteristic(required(fan).getCharacteristic(C.Active), 0), writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0)];
+  await settle();
+  writes.push(writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 0));
+  await settle();
+  handler.update(ataUnit({ capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }), Date.now());
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await Promise.all(writes);
+  assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+});
+
+test("fan metadata changes announce configuration, unchanged polls do not", () => {
+  const { handler, fan } = setup();
+  let events = 0;
+  required(fan).on("service-configurationChange", () => { events += 1; });
+  const changed = ataUnit({ capabilities: ataCapabilities({ numberOfFanSpeeds: 2, hasAutomaticFanSpeed: false }) });
+  handler.update(changed, Date.now());
+  assert.ok(events > 0);
+  events = 0;
+  handler.update(changed, Date.now());
+  assert.equal(events, 0);
+});

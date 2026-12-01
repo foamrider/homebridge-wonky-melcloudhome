@@ -129,16 +129,31 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       const validValues = this.hasAutoFan
         ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
         : [Characteristic.TargetFanState.MANUAL];
-      if (target.props.validValues?.length !== validValues.length ||
-          validValues.some((value, index) => target.props.validValues?.[index] !== value)) {
-        target.setProps({ validValues });
-      }
+      const targetChanged = target.props.validValues?.length !== validValues.length ||
+        validValues.some((value, index) => target.props.validValues?.[index] !== value);
       const rotation = this.fanService.getCharacteristic(Characteristic.RotationSpeed);
       const count = this.fanSpeeds.length;
       const maxValue = count > 0 ? 100 : 0;
       const minStep = count > 0 ? 100 / count : 1;
-      if (rotation.props.maxValue !== maxValue || rotation.props.minStep !== minStep) {
-        rotation.setProps({ minValue: 0, maxValue, minStep });
+      const rotationChanged = rotation.props.maxValue !== maxValue || rotation.props.minStep !== minStep;
+      if (targetChanged || rotationChanged) {
+        let notified = false;
+        const onConfiguration = (): void => { notified = true; };
+        this.fanService.on("service-configurationChange", onConfiguration);
+        try {
+          if (targetChanged) {
+            target.setProps({ validValues });
+          }
+          if (rotationChanged) {
+            rotation.setProps({ minValue: 0, maxValue, minStep });
+          }
+        } finally {
+          this.fanService.removeListener("service-configurationChange", onConfiguration);
+        }
+        // HAP in Homebridge 1.8 does not notify for setProps; remove when 1.8 support ends.
+        if (!notified) {
+          this.fanService.emit("service-configurationChange");
+        }
       }
       const isAuto = this.unit.setFanSpeed === "Auto" && this.hasAutoFan;
       const fanActive =
@@ -287,6 +302,8 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       }
       if (nextPower === false) {
         manualUnavailable = false;
+        fanSpeed = undefined;
+        currentSpeed = this.unit.setFanSpeed;
       }
       if (write.power !== undefined) {
         climatePower = write.power;
