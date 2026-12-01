@@ -34,16 +34,17 @@ AccessoryInformation stays readable.
 ## Air-to-air (ATA)
 
 HeaterCooler:
-- `Active` is unit power. A power-on carries the current mode.
+- `Active` is unit power. A power-on carries the current mode. If no mode is known and the write supplies no target mode, it fails without sending a command.
 - `TargetHeaterCoolerState`: Heat is HEAT; Cool and Dry are COOL; Automatic, Fan, and unknown modes are AUTO. Valid values come from `hasHeatOperationMode`, `hasCoolOperationMode`, and `hasAutoOperationMode`.
 - `CurrentHeaterCoolerState` is inferred, because MELCloud Home reports no compressor state: off is INACTIVE; Heat is HEATING below the setpoint; Cool and Dry are COOLING above it; Automatic uses a 0.5 °C dead band; everything else is IDLE.
 - Thresholds: the heating threshold covers the Heat and Automatic ranges, the cooling threshold the Cool/Dry and Automatic ranges. The step is 0.5 °C with `hasHalfDegreeIncrements`, otherwise 1 °C. A write uses the threshold of the current mode; in Automatic, two thresholds in one write send their midpoint.
 - Ranges use the capability values only when they lie inside the safe envelope: Heat 10 to 31 °C, other modes 16 to 31 °C.
 
 Fanv2 (with `enableFan` and `numberOfFanSpeeds` > 0):
-- `Active` is unit power: off turns the AC off, on turns it on with its current mode.
-- `RotationSpeed` has one step per real speed (100 / N) and maps to `One` to `N`. 0 % turns the AC off. A speed while the AC is off turns it on with mode and speed in one request.
-- `TargetFanState` AUTO is offered only with `hasAutomaticFanSpeed`. In Auto, `RotationSpeed` shows the last manual speed, and Manual resumes it.
+- `RotationSpeed` has one step per numbered speed (100 / N) and maps to `One` to `N` (on 5-speed units, `20 %` is `One` / Silent and `40 %`–`100 %` are `Two`–`Five`). Selecting a manual speed while the AC is off turns the AC on with mode and speed in one request.
+- On units with `hasAutomaticFanSpeed`: `Active = INACTIVE` and `RotationSpeed = 0 %` set `setFanSpeed` to `Auto` and never turn the AC off (AC power stays on `HeaterCooler`). In `Auto`, the fan shows `Active = INACTIVE`, `RotationSpeed = 0 %`, and `TargetFanState = AUTO`; turning the fan on or switching `TargetFanState` to `MANUAL` resumes the last manual speed (and turns an off AC on if `Active` was turned on).
+- Auto support and allowed fan modes follow the latest capability report. A later, separate Auto selection survives an earlier queued AC power-off; AC power-off in the same HomeKit write suppresses fan speed changes. A Manual selection preserves a compatible pending numbered slider speed.
+- On units without `hasAutomaticFanSpeed`: `TargetFanState` allows only `MANUAL`, `Active` mirrors unit power, and `0 %` turns the AC off.
 - `SwingMode` (with `enableSwing` and `hasSwing` or `hasAirDirection`): on sets the vertical vane to `Swing`, off sets it to `Auto`.
 
 Switch `Standby` (with `enableStandby` and `hasStandby`): `inStandbyMode`.

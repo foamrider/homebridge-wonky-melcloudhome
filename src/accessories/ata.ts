@@ -26,6 +26,8 @@ export const FAN_SLIDER_QUIET_MS = 500;
 /** The unit changes that one batch of HomeKit writes asks for. */
 type AtaChange = {
   power?: boolean;
+  /** Fan tile Active when the unit has automatic fan speed (Off = Auto, On = manual). */
+  fanActive?: boolean;
   target?: HeaterCoolerTarget;
   heatingThreshold?: number;
   coolingThreshold?: number;
@@ -43,7 +45,10 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   private readonly standbyService?: Service;
   private readonly allowedTargets: HeaterCoolerTarget[];
   private readonly fanSpeeds: AtaFanSpeed[];
-  /** The last numbered speed, shown and resumed while the fan is in Auto. */
+  private get hasAutoFan(): boolean {
+    return this.unit.capabilities.hasAutomaticFanSpeed;
+  }
+  /** The last numbered speed, resumed when leaving Auto without picking a speed. */
   private lastManualSpeed: AtaFanSpeed | undefined;
 
   constructor(deps: AccessoryDeps<AtaUnit>) {
@@ -116,13 +121,20 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     );
 
     if (this.fanService) {
-      const isAuto = this.unit.setFanSpeed === "Auto" && this.unit.capabilities.hasAutomaticFanSpeed;
-      this.fanService.updateCharacteristic(Characteristic.Active, active);
+      this.fanService.getCharacteristic(Characteristic.TargetFanState).setProps({
+        validValues: this.hasAutoFan
+          ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
+          : [Characteristic.TargetFanState.MANUAL],
+      });
+      const isAuto = this.unit.setFanSpeed === "Auto" && this.hasAutoFan;
+      const fanActive =
+        this.unit.power && !isAuto ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE;
+      this.fanService.updateCharacteristic(Characteristic.Active, fanActive);
       this.fanService.updateCharacteristic(
         Characteristic.TargetFanState,
         isAuto ? Characteristic.TargetFanState.AUTO : Characteristic.TargetFanState.MANUAL,
       );
-      const percent = getFanSpeedPercent(this.lastManualSpeed ?? null, this.fanSpeeds);
+      const percent = isAuto ? 0 : getFanSpeedPercent(this.lastManualSpeed ?? null, this.fanSpeeds);
       if (percent !== null) {
         this.fanService.updateCharacteristic(Characteristic.RotationSpeed, percent);
       }
@@ -139,19 +151,17 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     this.standbyService?.updateCharacteristic(Characteristic.On, this.unit.inStandbyMode);
   }
 
-  protected planWrite(change: AtaChange): PlannedWrite<AtaUnit> {
+  protected planWrite(change: AtaChange, fieldWriteIds: ReadonlyMap<string, number>): PlannedWrite<AtaUnit> {
     const { id, capabilities } = this.unit;
     const calls: Array<() => Promise<void>> = [];
     const patch: Partial<AtaUnit> = {};
 
     const mode = change.target ? getAtaModeForTarget(change.target) : this.unit.operationMode;
-    // The slider position implies power: 0 % turns the unit off, and a speed turns an off unit on
-    // in the same request. An Active write in the same batch wins, and an explicit Auto discards
-    // the position altogether, including the power it implies.
-    const rotation = change.fanMode === "auto" ? undefined : change.rotationSpeed;
-    const sliderPower =
-      rotation === undefined ? undefined : rotation > 0 ? (this.unit.power ? undefined : true) : false;
-    const power = change.power ?? sliderPower;
+    const power = change.power ?? this.impliedFanPower(change);
+
+    if (power === true && mode === null) {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
 
     if (power === true) {
       // A power-on without the mode can fault multi-split outdoor units. The mode it carries is
@@ -183,7 +193,14 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       patch.setTemperature = temperature;
     }
 
-    const fanSpeed = power === false ? undefined : this.requestedFanSpeed(change);
+    const requestedSpeed = this.requestedFanSpeed(change);
+    const powerWriteId = fieldWriteIds.get("power") ?? -1;
+    // A later Auto action must survive an earlier power-off queued behind a slow request.
+    const laterAuto = requestedSpeed === "Auto" &&
+      (["fanMode", "fanActive", "rotationSpeed"] as const).some((field) =>
+        change[field] !== undefined &&
+        (fieldWriteIds.get(field) ?? -1) > powerWriteId);
+    const fanSpeed = power === false && !laterAuto ? undefined : requestedSpeed;
     if (fanSpeed !== undefined) {
       calls.push(() => this.client.setAtaFanSpeed(id, fanSpeed));
       patch.setFanSpeed = fanSpeed;
@@ -204,25 +221,39 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     return { calls, patch };
   }
 
-  // The slider position implies power and a manual speed, and Auto replaces a speed, so the order
-  // of actions matters. Within one HomeKit write, explicit Active and fan mode values win over the
-  // slider. Across separate actions the later one wins: a slider move replaces Active and fan mode
-  // values from an earlier write, and Auto replaces an earlier position.
+  // Within one HomeKit write, every field is kept so planWrite resolves them regardless of
+  // characteristic order. Across separate writes in one pending batch, a later fan action replaces
+  // conflicting fields from an earlier write.
   protected override mergeChange(
     pending: AtaChange,
     incoming: AtaChange,
     origin: ChangeOrigin<AtaChange>,
   ): void {
+    const clearEarlier = (field: Extract<keyof AtaChange, string>): void => {
+      if (incoming[field] === undefined && origin.writeIdOf(field) !== origin.writeId) {
+        pending[field] = undefined;
+      }
+    };
+
     if (incoming.rotationSpeed !== undefined) {
-      if (incoming.power === undefined && origin.writeIdOf("power") !== origin.writeId) {
-        pending.power = undefined;
+      if (!this.hasAutoFan || incoming.rotationSpeed > 0) {
+        clearEarlier("power");
       }
-      if (incoming.fanMode === undefined && origin.writeIdOf("fanMode") !== origin.writeId) {
-        pending.fanMode = undefined;
-      }
+      clearEarlier("fanActive");
+      clearEarlier("fanMode");
     }
-    if (incoming.fanMode === "auto") {
-      pending.rotationSpeed = undefined;
+    if (incoming.fanActive !== undefined) {
+      if (incoming.fanActive) {
+        clearEarlier("power");
+      }
+      clearEarlier("rotationSpeed");
+      clearEarlier("fanMode");
+    }
+    if (incoming.fanMode !== undefined) {
+      if (incoming.fanMode === "auto" || (this.hasAutoFan && pending.rotationSpeed === 0)) {
+        clearEarlier("rotationSpeed");
+      }
+      clearEarlier("fanActive");
     }
     Object.assign(pending, incoming);
   }
@@ -270,12 +301,14 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     const { Characteristic } = this.api.hap;
     const fanService = this.fanService;
 
-    this.bind(fanService.getCharacteristic(Characteristic.Active), (value) => ({
-      power: value === Characteristic.Active.ACTIVE,
-    }));
+    this.bind(fanService.getCharacteristic(Characteristic.Active), (value) =>
+      this.hasAutoFan
+        ? { fanActive: value === Characteristic.Active.ACTIVE }
+        : { power: value === Characteristic.Active.ACTIVE },
+    );
     this.bind(
       fanService.getCharacteristic(Characteristic.TargetFanState).setProps({
-        validValues: this.unit.capabilities.hasAutomaticFanSpeed
+        validValues: this.hasAutoFan
           ? [Characteristic.TargetFanState.MANUAL, Characteristic.TargetFanState.AUTO]
           : [Characteristic.TargetFanState.MANUAL],
       }),
@@ -318,15 +351,36 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     }
   }
 
+  private impliedFanPower(change: AtaChange): boolean | undefined {
+    if (this.hasAutoFan) {
+      // With automatic fan speed, 0 % and Fan Off select Auto and never turn the AC off;
+      // selecting a manual speed or turning the fan on still powers an off AC on.
+      const wantsManualOn =
+        change.fanMode !== "auto" &&
+        change.fanActive !== false &&
+        ((change.rotationSpeed !== undefined && change.rotationSpeed > 0) ||
+          (change.fanActive === true && change.rotationSpeed === undefined));
+      return wantsManualOn && !this.unit.power ? true : undefined;
+    }
+
+    if (change.rotationSpeed === undefined) {
+      return undefined;
+    }
+    return change.rotationSpeed > 0 ? (this.unit.power ? undefined : true) : false;
+  }
+
   private requestedFanSpeed(change: AtaChange): AtaFanSpeed | undefined {
-    if (change.fanMode === "auto") {
+    if (this.hasAutoFan && (change.fanMode === "auto" || change.fanActive === false)) {
       return "Auto";
     }
-    if (change.rotationSpeed !== undefined && change.rotationSpeed > 0) {
-      return getFanSpeedForPercent(change.rotationSpeed, this.fanSpeeds);
+    if (change.rotationSpeed !== undefined) {
+      if (change.rotationSpeed > 0) {
+        return getFanSpeedForPercent(change.rotationSpeed, this.fanSpeeds);
+      }
+      return this.hasAutoFan ? "Auto" : undefined;
     }
     const isManual = this.fanSpeeds.some((speed) => speed === this.unit.setFanSpeed);
-    if (change.fanMode === "manual" && !isManual) {
+    if ((change.fanActive === true || change.fanMode === "manual") && !isManual) {
       return this.lastManualSpeed ?? this.fanSpeeds[Math.ceil(this.fanSpeeds.length / 2) - 1];
     }
     return undefined;

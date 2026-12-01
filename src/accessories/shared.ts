@@ -121,7 +121,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   }
 
   /** Turns one batch of HomeKit writes into client calls. An empty plan sends nothing. */
-  protected abstract planWrite(change: TChange): PlannedWrite<TUnit>;
+  protected abstract planWrite(change: TChange, fieldWriteIds: ReadonlyMap<string, number>): PlannedWrite<TUnit>;
 
   /**
    * Answers reads with the pushed value and, with `toChange`, queues writes as unit changes.
@@ -336,7 +336,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
           return;
         }
         try {
-          await this.sendWrite(next.change);
+          await this.sendWrite(next.change, next.fieldWriteIds);
           resolveDone();
         } catch (error) {
           rejectDone(error);
@@ -347,8 +347,8 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     return done;
   }
 
-  private async sendWrite(change: TChange): Promise<void> {
-    const plan = this.planWrite(change);
+  private async sendWrite(change: TChange, fieldWriteIds: ReadonlyMap<string, number>): Promise<void> {
+    const plan = this.planWrite(change, fieldWriteIds);
     if (plan.calls.length > 0) {
       try {
         // Start every call in this tick so the client merges them into one request.

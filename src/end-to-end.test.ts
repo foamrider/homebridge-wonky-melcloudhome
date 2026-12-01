@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 
 import type { PlatformAccessory, PlatformConfig, Service } from "homebridge";
 
+import { FAN_SLIDER_QUIET_MS } from "./accessories/ata";
 import { MAX_PLAN_DELAY_MS } from "./accessories/shared";
 import { DEFAULT_WRITE_DEADLINE_MS } from "./client/coalescer";
 import { MelCloudHomePlatform } from "./platform";
@@ -73,10 +74,10 @@ const required = <T>(value: T | undefined, what: string): T => {
   return value;
 };
 
-const startPlatform = async (t: TestContext) => {
+const startPlatform = async (t: TestContext, initialContext = context()) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.UTC(2026, 10, 22, 12) });
   const server = new FakeMelCloud();
-  server.context = context();
+  server.context = initialContext;
   const { client } = createTestClient(server);
   const { api, calls } = createTestHomebridge();
   const { log, entries } = createTestLog();
@@ -168,6 +169,55 @@ test("a HomeKit scene that turns an AC on sends one request with power, mode, an
   );
 });
 
+test("setting the ATA fan slider to 0 % switches to Auto and keeps the AC on", async (t) => {
+  const { server, api, accessory } = await startPlatform(t);
+  const { Characteristic: C, Service: S } = api.hap;
+  const ata = accessory("ata-1");
+  const heaterCooler = service(ata, ata.getService(S.HeaterCooler));
+  const fan = service(ata, ata.getService(S.Fanv2));
+
+  // Turn on at speed Two first, then drag the fan slider to 0 % (Apple Home sends Active=0 + Speed=0).
+  const turnOn = [
+    writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.ACTIVE),
+    writeCharacteristic(fan.getCharacteristic(C.RotationSpeed), 40),
+  ];
+  await flush();
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await flush();
+  t.mock.timers.tick(1);
+  await flush();
+  await Promise.all(turnOn);
+
+  const toAuto = [
+    writeCharacteristic(fan.getCharacteristic(C.Active), C.Active.INACTIVE),
+    writeCharacteristic(fan.getCharacteristic(C.RotationSpeed), 0),
+  ];
+  await flush();
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await flush();
+  t.mock.timers.tick(1);
+  await flush();
+  await Promise.all(toAuto);
+
+  const puts = server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/ataunit/ata-1");
+  assert.equal(puts.length, 2);
+  const body: unknown = JSON.parse(required(puts[1], "the Auto PUT").body);
+  assert.deepEqual(body, {
+    power: null,
+    operationMode: null,
+    setFanSpeed: "Auto",
+    vaneHorizontalDirection: null,
+    vaneVerticalDirection: null,
+    setTemperature: null,
+    temperatureIncrementOverride: null,
+    inStandbyMode: null,
+  });
+  assert.equal(heaterCooler.getCharacteristic(C.Active).value, C.Active.ACTIVE);
+  assert.equal(fan.getCharacteristic(C.Active).value, C.Active.INACTIVE);
+  assert.equal(fan.getCharacteristic(C.RotationSpeed).value, 0);
+  assert.equal(fan.getCharacteristic(C.TargetFanState).value, C.TargetFanState.AUTO);
+});
+
 test("the hot water thermostat sets a 50 °C tank target", async (t) => {
   const { server, api, accessory } = await startPlatform(t);
   const { Characteristic: C, Service: S } = api.hap;
@@ -243,4 +293,19 @@ test("during an outage the accessories answer No Response, and they recover", as
   t.mock.timers.tick(60_000);
   await flush();
   assert.equal(await readCharacteristic(active), C.Active.INACTIVE, "the next good poll recovers");
+});
+
+
+test("an unknown ATA mode rejects fan power-on without a control PUT", async (t) => {
+  const initial = context();
+  const building = required(initial.buildings[0], "building");
+  const unit = required(building.airToAirUnits[0], "unit");
+  unit.settings = unit.settings.filter((value) => value.name !== "OperationMode");
+  const { server, api, accessory } = await startPlatform(t, initial);
+  const ata = accessory("ata-1");
+  const fan = service(ata, ata.getService(api.hap.Service.Fanv2));
+  const result = hapStatusOf(writeCharacteristic(fan.getCharacteristic(api.hap.Characteristic.Active), 1));
+  await flush();
+  assert.equal(await result, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.equal(server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/ataunit/ata-1").length, 0);
 });

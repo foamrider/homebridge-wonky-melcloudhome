@@ -339,8 +339,34 @@ describe("ATA fan", () => {
     ]);
   });
 
-  test("fan power is unit power", async (t) => {
+  test("with automatic fan speed, 0 % and fan off set Auto without turning the AC off", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const cases: Array<[power: boolean, speed: AtaFanSpeed, write: "active" | "speed", value: number, expected: unknown[][]]> = [
+      [true, "Three", "active", 0, [["setAtaFanSpeed", "ata-1", "Auto"]]],
+      [true, "Auto", "active", 1, [["setAtaFanSpeed", "ata-1", "Three"]]],
+      [false, "Three", "active", 1, [["setAtaPower", "ata-1", true, "Cool"]]],
+      [false, "Auto", "active", 1, [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Three"]]],
+      [true, "Three", "speed", 0, [["setAtaFanSpeed", "ata-1", "Auto"]]],
+      [true, "Auto", "speed", 20, [["setAtaFanSpeed", "ata-1", "One"]]],
+      [false, "Auto", "speed", 40, [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Two"]]],
+      [true, "Three", "speed", 40, [["setAtaFanSpeed", "ata-1", "Two"]]],
+    ];
+    for (const [power, setFanSpeed, write, value, expected] of cases) {
+      const { fan, C, calls, bursts } = setup(ataUnit({ power, operationMode: "Cool", setFanSpeed }));
+      if (write === "active") {
+        await writeCharacteristic(required(fan).getCharacteristic(C.Active), value);
+      } else {
+        await writeSlider(t, required(fan).getCharacteristic(C.RotationSpeed), value);
+      }
+
+      assert.deepEqual(calls(), expected, `${power} ${setFanSpeed} ${write} ${value}`);
+      assert.equal(bursts(), 1);
+    }
+  });
+
+  test("without automatic fan speed, fan power is unit power", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const capabilities = ataCapabilities({ hasAutomaticFanSpeed: false });
     const cases: Array<[power: boolean, write: "active" | "speed", value: number, expected: unknown[][]]> = [
       [true, "active", 0, [["setAtaPower", "ata-1", false, undefined]]],
       [false, "active", 1, [["setAtaPower", "ata-1", true, "Cool"]]],
@@ -349,7 +375,7 @@ describe("ATA fan", () => {
       [true, "speed", 40, [["setAtaFanSpeed", "ata-1", "Two"]]],
     ];
     for (const [power, write, value, expected] of cases) {
-      const { fan, C, calls, bursts } = setup(ataUnit({ power, operationMode: "Cool" }));
+      const { fan, C, calls, bursts } = setup(ataUnit({ power, operationMode: "Cool", capabilities }));
       if (write === "active") {
         await writeCharacteristic(required(fan).getCharacteristic(C.Active), value);
       } else {
@@ -426,17 +452,30 @@ describe("ATA fan", () => {
     assert.equal(target.value, withoutAuto.C.TargetFanState.MANUAL);
   });
 
-  test("in Auto, RotationSpeed keeps the last manual speed and Manual resumes it", async () => {
-    const { fan, handler, C, calls } = setup(ataUnit({ setFanSpeed: "Four" }));
+  test("in Auto, the fan tile shows inactive at 0 % and resumes the last manual speed", async () => {
+    const { heaterCooler, fan, handler, C, calls } = setup(ataUnit({ setFanSpeed: "Four" }));
     const fanService = required(fan);
     handler.update(ataUnit({ setFanSpeed: "Auto" }), Date.now());
 
+    assert.equal(heaterCooler.getCharacteristic(C.Active).value, C.Active.ACTIVE);
+    assert.equal(fanService.getCharacteristic(C.Active).value, C.Active.INACTIVE);
     assert.equal(fanService.getCharacteristic(C.TargetFanState).value, C.TargetFanState.AUTO);
+    assert.equal(fanService.getCharacteristic(C.RotationSpeed).value, 0);
+
+    await writeCharacteristic(fanService.getCharacteristic(C.Active), C.Active.ACTIVE);
+    assert.equal(fanService.getCharacteristic(C.Active).value, C.Active.ACTIVE);
     assert.equal(fanService.getCharacteristic(C.RotationSpeed).value, 80);
+
+    await writeCharacteristic(fanService.getCharacteristic(C.Active), C.Active.INACTIVE);
+    assert.equal(heaterCooler.getCharacteristic(C.Active).value, C.Active.ACTIVE);
+    assert.equal(fanService.getCharacteristic(C.Active).value, C.Active.INACTIVE);
+    assert.equal(fanService.getCharacteristic(C.RotationSpeed).value, 0);
 
     await writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.MANUAL);
     await writeCharacteristic(fanService.getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO);
     assert.deepEqual(calls(), [
+      ["setAtaFanSpeed", "ata-1", "Four"],
+      ["setAtaFanSpeed", "ata-1", "Auto"],
       ["setAtaFanSpeed", "ata-1", "Four"],
       ["setAtaFanSpeed", "ata-1", "Auto"],
     ]);
@@ -547,7 +586,7 @@ describe("ATA writes that overlap a slow request", () => {
   test("in one pending batch, the later of fan off and a slider move wins", async (t) => {
     const cases: Array<[first: "off" | "slider", expected: unknown[][]]> = [
       ["off", [["setAtaFanSpeed", "ata-1", "Three"]]],
-      ["slider", [["setAtaPower", "ata-1", false, undefined]]],
+      ["slider", [["setAtaFanSpeed", "ata-1", "Auto"]]],
     ];
     for (const [first, expected] of cases) {
       await t.test(`${first} first`, async (t) => {
@@ -578,9 +617,9 @@ describe("ATA writes that overlap a slow request", () => {
     }
   });
 
-  test("in one HomeKit write, an explicit Active decides power, whatever the order", async (t) => {
-    for (const order of ["active first", "speed first"] as const) {
-      await t.test(order, async (t) => {
+  test("in one HomeKit write, HeaterCooler Active decides AC power alongside fan writes", async (t) => {
+    for (const order of ["active first", "fan first"] as const) {
+      await t.test(`off + speed (${order})`, async (t) => {
         t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
         const { heaterCooler, fan, C, calls } = setup();
         const off = () => writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.INACTIVE);
@@ -592,6 +631,30 @@ describe("ATA writes that overlap a slow request", () => {
         await Promise.all(writes);
 
         assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+      });
+
+      await t.test(`off + fan off (${order})`, async () => {
+        const { heaterCooler, fan, C, calls } = setup();
+        const acOff = () => writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.INACTIVE);
+        const fanOff = () => writeCharacteristic(required(fan).getCharacteristic(C.Active), C.Active.INACTIVE);
+
+        await Promise.all(order === "active first" ? [acOff(), fanOff()] : [fanOff(), acOff()]);
+
+        assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+      });
+
+      await t.test(`on + fan off (${order})`, async () => {
+        const { heaterCooler, fan, C, calls, bursts } = setup(ataUnit({ power: false, operationMode: "Heat" }));
+        const acOn = () => writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.ACTIVE);
+        const fanOff = () => writeCharacteristic(required(fan).getCharacteristic(C.Active), C.Active.INACTIVE);
+
+        await Promise.all(order === "active first" ? [acOn(), fanOff()] : [fanOff(), acOn()]);
+
+        assert.deepEqual(calls(), [
+          ["setAtaPower", "ata-1", true, "Heat"],
+          ["setAtaFanSpeed", "ata-1", "Auto"],
+        ]);
+        assert.equal(bursts(), 1);
       });
     }
   });
@@ -663,6 +726,8 @@ describe("ATA writes that overlap a slow request", () => {
       ataUnit({ power: true, setFanSpeed: "Auto" }),
       ataUnit({ power: false, setFanSpeed: "Three" }),
       ataUnit({ power: false, setFanSpeed: "Auto" }),
+      ataUnit({ power: true, setFanSpeed: "Three", capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }),
+      ataUnit({ power: false, setFanSpeed: "Three", capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }),
     ]) {
       for (const kinds of kindSets) {
         for (const assignment of assignments(kinds)) {
@@ -827,4 +892,61 @@ describe("ATA writes that overlap a slow request", () => {
       ]);
     },
   );
+});
+
+
+describe("fan review regressions", () => {
+  test("Manual preserves an earlier slider command without Auto support", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    for (const percent of [0, 40]) {
+      const { fan, C, calls } = setup(ataUnit({ capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+      const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), percent);
+      await settle();
+      const manual = writeCharacteristic(required(fan).getCharacteristic(C.TargetFanState), C.TargetFanState.MANUAL);
+      await settle();
+      t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+      await Promise.all([slider, manual]);
+      assert.deepEqual(calls(), percent === 0
+        ? [["setAtaPower", "ata-1", false, undefined]]
+        : [["setAtaFanSpeed", "ata-1", "Two"]]);
+    }
+  });
+
+  test("a later separate Auto selection survives queued climate power-off", async () => {
+    const { heaterCooler, fan, C, client, calls } = setup();
+    const release = client.hold();
+    const mode = writeCharacteristic(heaterCooler.getCharacteristic(C.TargetHeaterCoolerState), C.TargetHeaterCoolerState.COOL);
+    await settle();
+    const off = writeCharacteristic(heaterCooler.getCharacteristic(C.Active), C.Active.INACTIVE);
+    await settle();
+    const auto = writeCharacteristic(required(fan).getCharacteristic(C.Active), C.Active.INACTIVE);
+    await settle();
+    release();
+    await Promise.all([mode, off, auto]);
+    assert.deepEqual(calls(), [
+      ["setAtaMode", "ata-1", "Cool"],
+      ["setAtaPower", "ata-1", false, undefined],
+      ["setAtaFanSpeed", "ata-1", "Auto"],
+    ]);
+  });
+
+  test("a refreshed capability changes Fan Off and allowed modes", async () => {
+    const { handler, fan, C, calls } = setup();
+    handler.update(ataUnit({ capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }), Date.now());
+    assert.deepEqual(required(fan).getCharacteristic(C.TargetFanState).props.validValues, [C.TargetFanState.MANUAL]);
+    await writeCharacteristic(required(fan).getCharacteristic(C.Active), C.Active.INACTIVE);
+    assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+  });
+
+  test("fan power-on with an unknown mode fails before sending anything", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    for (const slider of [false, true]) {
+      const { fan, C, api, calls } = setup(ataUnit({ power: false, operationMode: null }));
+      const result = hapStatusOf(writeCharacteristic(required(fan).getCharacteristic(slider ? C.RotationSpeed : C.Active), slider ? 40 : C.Active.ACTIVE));
+      await settle();
+      t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+      assert.equal(await result, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      assert.deepEqual(calls(), []);
+    }
+  });
 });
