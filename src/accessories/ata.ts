@@ -244,8 +244,10 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       ? this.lastManualSpeed : speeds[Math.ceil(speeds.length / 2) - 1];
     let currentSpeed = this.unit.setFanSpeed;
     const lastSliderAction = writes.findLastIndex((write) =>
-      (write.rotationSpeed !== undefined && !(write.rotationSpeed === 0 && write.rotationAuto &&
-        (write.fanMode === "manual" || write.fanActive === true))) ||
+      (write.rotationSpeed !== undefined && !(write.rotationSpeed === 0 &&
+        (write.rotationAuto
+          ? write.fanMode === "manual" || write.fanActive === true
+          : write.power === true || write.fanActive === true))) ||
       write.fanMode === "auto" || write.power === false ||
       (write.fanActive === false && (write.fanAuto || write.power !== true)));
     for (const [index, original] of writes.entries()) {
@@ -297,6 +299,9 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
         fanPower = undefined;
       }
       if (nextSpeed !== undefined) {
+        if (nextSpeed === "Auto") {
+          manualUnavailable = false;
+        }
         fanSpeed = nextSpeed;
         currentSpeed = nextSpeed;
         if (nextSpeed !== "Auto") {

@@ -1246,3 +1246,29 @@ test("final Auto survives loss of manual speeds during a paired fan drag", async
   await Promise.all(writes);
   assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
 });
+
+
+test("slider-only Auto clears a superseded manual-speed failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { handler, fan, C, calls } = setup(ataUnit({ power: false }));
+  const writes = [writeCharacteristic(required(fan).getCharacteristic(C.Active), 1), writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 80)];
+  await settle();
+  writes.push(writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0));
+  await settle();
+  handler.update(ataUnit({ power: false, capabilities: ataCapabilities({ numberOfFanSpeeds: 0 }) }), Date.now());
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await Promise.all(writes);
+  assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
+});
+
+test("non-Auto climate On suppresses Fan Off and zero without cancelling an earlier speed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { heaterCooler, fan, C, calls } = setup(ataUnit({ setFanSpeed: "One", operationMode: "Cool", capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+  const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 80);
+  await settle();
+  const writes = [writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 1), writeCharacteristic(required(fan).getCharacteristic(C.Active), 0), writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0)];
+  await settle();
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await Promise.all([slider, ...writes]);
+  assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Four"]]);
+});
