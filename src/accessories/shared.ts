@@ -26,8 +26,8 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
 
 type PendingWrite<TChange> = {
   change: TChange;
-  /** For each field of `change`, the HomeKit write that last set it. */
-  fieldWriteIds: Map<string, number>;
+  /** Complete HomeKit writes in arrival order, bounded independently of the deadline. */
+  writes: Map<number, TChange>;
   done: Promise<void>;
   /** Holds the batch until no change has arrived for `quietMs`, at most MAX_QUIET_MS after the first. */
   extendQuiet(quietMs: number): void;
@@ -102,7 +102,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
   protected abstract refreshCharacteristics(): void;
 
   /** Turns one batch of HomeKit writes into client calls. An empty plan sends nothing. */
-  protected abstract planWrite(change: TChange, fieldWriteIds: ReadonlyMap<string, number>): PlannedWrite<TUnit>;
+  protected abstract planWrite(change: TChange, writes: ReadonlyArray<TChange>): PlannedWrite<TUnit>;
 
   /**
    * Answers reads with the pushed value and, with `toChange`, queues writes as unit changes.
@@ -251,10 +251,12 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     const pending = this.pendingWrite;
     if (pending) {
       const writeId = this.currentWriteId();
-      Object.assign(pending.change, change);
-      for (const field of Object.keys(change)) {
-        pending.fieldWriteIds.set(field, writeId);
+      const existing = pending.writes.get(writeId);
+      if (!existing && pending.writes.size >= 128) {
+        return Promise.reject(this.communicationFailure());
       }
+      pending.writes.set(writeId, Object.assign(existing ?? { ...change }, change));
+      Object.assign(pending.change, change);
       if (quietMs > 0) {
         pending.extendQuiet(quietMs);
       }
@@ -274,7 +276,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
     const next: PendingWrite<TChange> = {
       change: { ...change },
-      fieldWriteIds: new Map(Object.keys(change).map((field) => [field, this.currentWriteId()])),
+      writes: new Map([[this.currentWriteId(), { ...change }]]),
       done,
       extendQuiet: (ms) => {
         quietUntil = Math.min(Date.now() + ms, firstChangeAt + MAX_QUIET_MS);
@@ -314,7 +316,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
           return;
         }
         try {
-          await this.sendWrite(next.change, next.fieldWriteIds);
+          await this.sendWrite(next.change, [...next.writes.values()]);
           resolveDone();
         } catch (error) {
           rejectDone(error);
@@ -325,8 +327,8 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     return done;
   }
 
-  private async sendWrite(change: TChange, fieldWriteIds: ReadonlyMap<string, number>): Promise<void> {
-    const plan = this.planWrite(change, fieldWriteIds);
+  private async sendWrite(change: TChange, writes: ReadonlyArray<TChange>): Promise<void> {
+    const plan = this.planWrite(change, writes);
     if (plan.calls.length > 0) {
       try {
         // Start every call in this tick so the client merges them into one request.

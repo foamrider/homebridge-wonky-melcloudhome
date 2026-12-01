@@ -1027,3 +1027,69 @@ describe("complete fan write precedence", () => {
     assert.equal(props.mock.callCount(), 1);
   });
 });
+
+
+describe("ordered complete HomeKit writes", () => {
+  test("Manual cannot revive a slider suppressed by climate Off in the same write", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { heaterCooler, fan, C, calls } = setup();
+    const off = writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 0);
+    const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+    await settle();
+    const manual = writeCharacteristic(required(fan).getCharacteristic(C.TargetFanState), C.TargetFanState.MANUAL);
+    await settle();
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    await Promise.all([off, slider, manual]);
+    assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+  });
+
+  test("a separate Manual selection after queued climate Off is retained", async () => {
+    const { heaterCooler, fan, C, client, calls } = setup(ataUnit({ setFanSpeed: "Auto" }));
+    const release = client.hold();
+    const mode = writeCharacteristic(heaterCooler.getCharacteristic(C.TargetHeaterCoolerState), C.TargetHeaterCoolerState.COOL);
+    await settle();
+    const off = writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 0);
+    await settle();
+    const manual = writeCharacteristic(required(fan).getCharacteristic(C.TargetFanState), C.TargetFanState.MANUAL);
+    await settle();
+    release();
+    await Promise.all([mode, off, manual]);
+    assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"], ["setAtaPower", "ata-1", false, undefined], ["setAtaFanSpeed", "ata-1", "Three"]]);
+  });
+
+  test("without Auto, climate Off wins over Fan On in either handler order", async () => {
+    for (const reverse of [false, true]) {
+      const { heaterCooler, fan, C, calls } = setup(ataUnit({ capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+      const actions = [
+        () => writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 0),
+        () => writeCharacteristic(required(fan).getCharacteristic(C.Active), 1),
+      ];
+      await Promise.all((reverse ? actions.reverse() : actions).map((action) => action()));
+      assert.deepEqual(calls(), [["setAtaPower", "ata-1", false, undefined]]);
+    }
+  });
+
+  test("a running unit with unknown mode still accepts a speed-only change", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { fan, C, calls } = setup(ataUnit({ power: true, operationMode: null }));
+    await writeSlider(t, required(fan).getCharacteristic(C.RotationSpeed), 40);
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Two"]]);
+  });
+
+  test("overflow rejects new actions while already accepted actions still complete", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { heaterCooler, fan, C, client, api } = setup();
+    const release = client.hold();
+    const mode = writeCharacteristic(heaterCooler.getCharacteristic(C.TargetHeaterCoolerState), C.TargetHeaterCoolerState.COOL);
+    await settle();
+    const writes: Array<Promise<void>> = [];
+    for (let index = 0; index < 128; index += 1) {
+      writes.push(writeCharacteristic(required(fan).getCharacteristic(C.Active), 0));
+      await settle();
+    }
+    const overflow = await hapStatusOf(writeCharacteristic(required(fan).getCharacteristic(C.Active), 1));
+    assert.equal(overflow, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    release();
+    await Promise.all([mode, ...writes]);
+  });
+});
