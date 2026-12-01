@@ -230,7 +230,13 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     let fanSpeed: AtaFanSpeed | undefined;
     let manual = this.lastManualSpeed ?? this.fanSpeeds[Math.ceil(this.fanSpeeds.length / 2) - 1];
     let currentSpeed = this.unit.setFanSpeed;
-    for (const write of writes) {
+    const lastSlider = writes.findLastIndex((write) => write.rotationSpeed !== undefined);
+    for (const [index, original] of writes.entries()) {
+      // A drag has one final position. Discard both speed and implied power from older
+      // positions, while retaining explicit climate and fan fields from those writes.
+      const write = index < lastSlider
+        ? { ...original, rotationSpeed: undefined, rotationAuto: undefined }
+        : original;
       const auto = write.fanMode === "auto" || (write.fanActive === false && write.fanAuto);
       const manualOn = write.fanActive === true;
       let nextPower: boolean | undefined;
@@ -248,7 +254,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
           nextSpeed = "Auto";
         } else if (write.rotationSpeed !== undefined && write.rotationSpeed > 0) {
           nextSpeed = getFanSpeedForPercent(write.rotationSpeed, this.fanSpeeds);
-        } else if (manualOn || write.fanMode === "manual") {
+        } else if ((manualOn && write.fanAuto) || write.fanMode === "manual") {
           if (!this.fanSpeeds.some((speed) => speed === currentSpeed)) {
             nextSpeed = manual;
           }

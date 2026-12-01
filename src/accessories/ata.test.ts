@@ -1093,3 +1093,30 @@ describe("ordered complete HomeKit writes", () => {
     await Promise.all([mode, ...writes]);
   });
 });
+
+
+describe("final slider position", () => {
+  test("a drag ending at zero discards earlier slider power and speed", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    for (const hasAutomaticFanSpeed of [false, true]) {
+      for (const operationMode of ["Cool", null] as const) {
+        const { fan, C, calls } = setup(ataUnit({ power: false, operationMode, capabilities: ataCapabilities({ hasAutomaticFanSpeed }) }));
+        const first = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+        await settle();
+        const last = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0);
+        await settle();
+        t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+        await Promise.all([first, last]);
+        assert.deepEqual(calls(), hasAutomaticFanSpeed
+          ? [["setAtaFanSpeed", "ata-1", "Auto"]]
+          : [["setAtaPower", "ata-1", false, undefined]]);
+      }
+    }
+  });
+
+  test("without Auto, Fan On preserves an unknown fan speed", async () => {
+    const { fan, C, calls } = setup(ataUnit({ power: false, operationMode: "Cool", setFanSpeed: null, capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+    await writeCharacteristic(required(fan).getCharacteristic(C.Active), 1);
+    assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"]]);
+  });
+});
