@@ -97,6 +97,17 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     this.refreshCharacteristics();
   }
 
+  override update(unit: AtaUnit, fetchedAt: number): void {
+    const capabilities = { ...unit.capabilities };
+    if (unit.unreportedFanCapabilities?.includes("hasAutomaticFanSpeed")) {
+      capabilities.hasAutomaticFanSpeed = this.unit.capabilities.hasAutomaticFanSpeed;
+    }
+    if (unit.unreportedFanCapabilities?.includes("numberOfFanSpeeds")) {
+      capabilities.numberOfFanSpeeds = this.unit.capabilities.numberOfFanSpeeds;
+    }
+    super.update({ ...unit, capabilities }, fetchedAt);
+  }
+
   protected refreshCharacteristics(): void {
     const { Characteristic } = this.api.hap;
     this.rememberManualSpeed();

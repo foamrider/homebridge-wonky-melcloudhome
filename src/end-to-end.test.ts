@@ -309,3 +309,27 @@ test("an unknown ATA mode rejects fan power-on without a control PUT", async (t)
   assert.equal(await result, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   assert.equal(server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/ataunit/ata-1").length, 0);
 });
+
+
+test("partial context polls preserve explicitly reported fan capabilities", async (t) => {
+  const initial = context();
+  const unit = required(required(initial.buildings[0], "building").airToAirUnits[0], "unit");
+  Object.assign(unit.capabilities, { hasAutomaticFanSpeed: false, numberOfFanSpeeds: 2 });
+  const { server, api, accessory } = await startPlatform(t, initial);
+  const fan = service(accessory("ata-1"), accessory("ata-1").getService(api.hap.Service.Fanv2));
+  const partial = context();
+  required(required(partial.buildings[0], "building").airToAirUnits[0], "unit").capabilities = { hasHalfDegreeIncrements: true, numberOfFanSpeeds: 2 };
+  Reflect.deleteProperty(required(required(partial.buildings[0], "building").airToAirUnits[0], "unit").capabilities, "numberOfFanSpeeds");
+  server.context = partial;
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(fan.getCharacteristic(api.hap.Characteristic.RotationSpeed).props.minStep, 50);
+  assert.deepEqual(fan.getCharacteristic(api.hap.Characteristic.TargetFanState).props.validValues, [api.hap.Characteristic.TargetFanState.MANUAL]);
+  await completeWrites(t, [writeCharacteristic(fan.getCharacteristic(api.hap.Characteristic.Active), 0)]);
+  const puts = server.requestsTo("PUT mobile.bff.melcloudhome.com/monitor/ataunit/ata-1");
+  assert.equal(puts.length, 1);
+  const body: unknown = JSON.parse(required(puts[0], "power-off PUT").body);
+  assert.ok(typeof body === "object" && body !== null && "power" in body && "setFanSpeed" in body);
+  assert.equal(body.power, false);
+  assert.equal(body.setFanSpeed, null);
+});

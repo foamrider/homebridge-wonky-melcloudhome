@@ -78,6 +78,8 @@ type BaseUnit = {
 };
 
 export type AtaUnit = BaseUnit & {
+  /** Fan capabilities absent or invalid in this response; retain the last report. */
+  unreportedFanCapabilities?: ReadonlyArray<"hasAutomaticFanSpeed" | "numberOfFanSpeeds">;
   type: "ata";
   operationMode: AtaOperationMode | null;
   setTemperature: number | null;
