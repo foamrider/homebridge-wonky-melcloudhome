@@ -44,7 +44,7 @@ type AtaChange = {
 export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   private readonly service: Service;
   private fanService?: Service;
-  private readonly swingEnabled: boolean;
+  private swingEnabled = false;
   private readonly standbyService?: Service;
   private readonly allowedTargets: HeaterCoolerTarget[];
   private get fanSpeeds(): AtaFanSpeed[] {
@@ -62,8 +62,6 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     const { capabilities } = this.unit;
 
     this.allowedTargets = getAtaAllowedTargets(capabilities);
-    this.swingEnabled =
-      this.config.enableSwing && (capabilities.hasSwing || capabilities.hasAirDirection);
 
     this.service =
       this.accessory.getService(Service.HeaterCooler) ??
@@ -376,6 +374,8 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     if (this.fanService || !this.config.enableFan || this.fanSpeeds.length === 0) {
       return;
     }
+    const { capabilities } = this.unit;
+    this.swingEnabled = this.config.enableSwing && (capabilities.hasSwing || capabilities.hasAirDirection);
     const fanName = toHapName(`${this.unit.name} Fan`, "Fan");
     // Reuse the untyped service so restored fan tiles keep their HomeKit identity.
     this.fanService = this.nameService(
