@@ -1310,3 +1310,18 @@ test("restored fan metadata changes are announced during handler construction", 
   assert.deepEqual(required(restored.fan).getCharacteristic(restored.C.TargetFanState).props.validValues, [restored.C.TargetFanState.MANUAL]);
   assert.equal(required(restored.fan).getCharacteristic(restored.C.RotationSpeed).props.minStep, 50);
 });
+
+
+test("the first positive speed count creates one working fan service", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { handler, accessory, S, C, calls } = setup(ataUnit({ capabilities: ataCapabilities({ numberOfFanSpeeds: 0 }) }));
+  assert.equal(accessory.getService(S.Fanv2), undefined);
+  const changed = ataUnit({ capabilities: ataCapabilities({ numberOfFanSpeeds: 2 }) });
+  handler.update(changed, Date.now());
+  handler.update(changed, Date.now());
+  assert.equal(accessory.services.filter((service) => service.UUID === S.Fanv2.UUID).length, 1);
+  const fan = required(accessory.getService(S.Fanv2));
+  assert.equal(fan.getCharacteristic(C.RotationSpeed).props.minStep, 50);
+  await writeSlider(t, fan.getCharacteristic(C.RotationSpeed), 100);
+  assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Two"]]);
+});

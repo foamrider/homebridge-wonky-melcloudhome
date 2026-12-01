@@ -43,7 +43,7 @@ type AtaChange = {
 
 export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   private readonly service: Service;
-  private readonly fanService?: Service;
+  private fanService?: Service;
   private readonly swingEnabled: boolean;
   private readonly standbyService?: Service;
   private readonly allowedTargets: HeaterCoolerTarget[];
@@ -73,14 +73,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       toHapName(this.unit.name, "Air Conditioner"),
     );
 
-    if (this.config.enableFan && this.fanSpeeds.length > 0) {
-      // No subtype, as the plugin always created the fan, so existing fan tiles keep their room.
-      const fanName = toHapName(`${this.unit.name} Fan`, "Fan");
-      this.fanService = this.nameService(
-        this.accessory.getService(Service.Fanv2) ?? this.accessory.addService(Service.Fanv2, fanName),
-        fanName,
-      );
-    }
+    this.ensureFanService();
     if (this.config.enableStandby && capabilities.hasStandby) {
       this.standbyService = this.secondaryService(
         Service.Switch,
@@ -92,7 +85,6 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     this.removeServicesExcept([this.service, this.fanService, this.standbyService]);
 
     this.configureHeaterCooler();
-    this.configureFan();
     this.configureStandby();
     this.refreshCharacteristics();
   }
@@ -109,6 +101,7 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
   }
 
   protected refreshCharacteristics(): void {
+    this.ensureFanService();
     const { Characteristic } = this.api.hap;
     this.rememberManualSpeed();
     const active = this.unit.power ? Characteristic.Active.ACTIVE : Characteristic.Active.INACTIVE;
@@ -377,6 +370,20 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     const displayUnits = this.service.getCharacteristic(Characteristic.TemperatureDisplayUnits);
     displayUnits.updateValue(Characteristic.TemperatureDisplayUnits.CELSIUS);
     this.bind(displayUnits);
+  }
+
+  private ensureFanService(): void {
+    if (this.fanService || !this.config.enableFan || this.fanSpeeds.length === 0) {
+      return;
+    }
+    const fanName = toHapName(`${this.unit.name} Fan`, "Fan");
+    // Reuse the untyped service so restored fan tiles keep their HomeKit identity.
+    this.fanService = this.nameService(
+      this.accessory.getService(this.api.hap.Service.Fanv2) ??
+        this.accessory.addService(this.api.hap.Service.Fanv2, fanName),
+      fanName,
+    );
+    this.configureFan();
   }
 
   private configureFan(): void {
