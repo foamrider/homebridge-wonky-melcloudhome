@@ -1219,3 +1219,30 @@ test("manual resume rejects loss of every supported manual speed", async () => {
   assert.equal(result, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   assert.deepEqual(calls(), []);
 });
+
+
+test("Manual with a suppressed zero preserves an earlier speed and implied power", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { fan, C, calls } = setup(ataUnit({ power: false, operationMode: "Cool", setFanSpeed: "Auto" }));
+  const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 80);
+  await settle();
+  const manual = writeCharacteristic(required(fan).getCharacteristic(C.TargetFanState), C.TargetFanState.MANUAL);
+  const zero = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0);
+  await settle();
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await Promise.all([slider, manual, zero]);
+  assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Four"]]);
+});
+
+test("final Auto survives loss of manual speeds during a paired fan drag", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { handler, fan, C, calls } = setup(ataUnit({ power: false }));
+  const writes = [writeCharacteristic(required(fan).getCharacteristic(C.Active), 1), writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 80)];
+  await settle();
+  writes.push(writeCharacteristic(required(fan).getCharacteristic(C.Active), 0), writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0));
+  await settle();
+  handler.update(ataUnit({ power: false, capabilities: ataCapabilities({ numberOfFanSpeeds: 0 }) }), Date.now());
+  t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+  await Promise.all(writes);
+  assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Auto"]]);
+});

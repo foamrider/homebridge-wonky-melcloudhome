@@ -238,12 +238,15 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     let fanPower: boolean | undefined;
     let fanPowerExplicit = false;
     let fanSpeed: AtaFanSpeed | undefined;
+    let manualUnavailable = false;
     const speeds = this.fanSpeeds;
     let manual = speeds.some((speed) => speed === this.lastManualSpeed)
       ? this.lastManualSpeed : speeds[Math.ceil(speeds.length / 2) - 1];
     let currentSpeed = this.unit.setFanSpeed;
     const lastSliderAction = writes.findLastIndex((write) =>
-      write.rotationSpeed !== undefined || write.fanMode === "auto" || write.power === false ||
+      (write.rotationSpeed !== undefined && !(write.rotationSpeed === 0 && write.rotationAuto &&
+        (write.fanMode === "manual" || write.fanActive === true))) ||
+      write.fanMode === "auto" || write.power === false ||
       (write.fanActive === false && (write.fanAuto || write.power !== true)));
     for (const [index, original] of writes.entries()) {
       // Later slider, Auto, or Off actions supersede an earlier slider as a whole.
@@ -264,9 +267,9 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
       }
       nextPower = write.power ?? nextPower;
       if (nextPower !== false) {
-        if (!auto && speeds.length === 0 &&
-            ((manualOn && write.fanAuto) || write.fanMode === "manual" || (write.rotationSpeed ?? 0) > 0)) {
-          throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+        const needsManual = (manualOn && write.fanAuto) || write.fanMode === "manual" || (write.rotationSpeed ?? 0) > 0;
+        if (auto || needsManual) {
+          manualUnavailable = !auto && !!needsManual && speeds.length === 0;
         }
         if (auto) {
           nextSpeed = "Auto";
@@ -279,6 +282,9 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
         } else if (write.rotationSpeed === 0 && write.rotationAuto) {
           nextSpeed = "Auto";
         }
+      }
+      if (nextPower === false) {
+        manualUnavailable = false;
       }
       if (write.power !== undefined) {
         climatePower = write.power;
@@ -297,6 +303,9 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
           manual = nextSpeed;
         }
       }
+    }
+    if (manualUnavailable) {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
     return { power: fanPower ?? climatePower, fanSpeed, explicitPowerOn: fanPower !== undefined ? fanPowerExplicit : climatePower === true };
   }
