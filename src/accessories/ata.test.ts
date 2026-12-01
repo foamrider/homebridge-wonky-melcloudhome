@@ -1193,3 +1193,29 @@ test("climate On overrides non-Auto Fan Off without cancelling an earlier slider
     assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Three"]]);
   }
 });
+
+
+test("non-Auto Fan On sends an explicit power command even when cached power is on", async () => {
+  const { fan, C, calls } = setup(ataUnit({ power: true, operationMode: "Cool", capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+  await writeCharacteristic(required(fan).getCharacteristic(C.Active), 1);
+  assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"]]);
+});
+
+test("manual resume and slider props follow a reduced speed count", async () => {
+  for (const remembered of ["Auto", "Five"] as const) {
+    const { handler, fan, C, calls } = setup(ataUnit({ setFanSpeed: remembered }));
+    handler.update(ataUnit({ setFanSpeed: "Auto", capabilities: ataCapabilities({ numberOfFanSpeeds: 2 }) }), Date.now());
+    assert.equal(required(fan).getCharacteristic(C.RotationSpeed).props.minStep, 50);
+    await writeCharacteristic(required(fan).getCharacteristic(C.Active), 1);
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "One"]]);
+  }
+});
+
+
+test("manual resume rejects loss of every supported manual speed", async () => {
+  const { handler, fan, C, api, calls } = setup(ataUnit({ setFanSpeed: "Auto" }));
+  handler.update(ataUnit({ setFanSpeed: "Auto", capabilities: ataCapabilities({ numberOfFanSpeeds: 0 }) }), Date.now());
+  const result = await hapStatusOf(writeCharacteristic(required(fan).getCharacteristic(C.Active), 1));
+  assert.equal(result, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.deepEqual(calls(), []);
+});
