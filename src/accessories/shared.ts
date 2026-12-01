@@ -24,14 +24,6 @@ export type PlannedWrite<TUnit extends MelCloudUnit> = {
   patch: Partial<TUnit>;
 };
 
-/** Where the fields of a pending batch came from (see currentWriteId). */
-export type ChangeOrigin<TChange> = {
-  /** The HomeKit write that the incoming change belongs to. */
-  writeId: number;
-  /** The HomeKit write that last set `field` in the pending batch. */
-  writeIdOf(field: Extract<keyof TChange, string>): number | undefined;
-};
-
 type PendingWrite<TChange> = {
   change: TChange;
   /** For each field of `change`, the HomeKit write that last set it. */
@@ -108,17 +100,6 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
 
   /** Pushes the current unit state into every characteristic. */
   protected abstract refreshCharacteristics(): void;
-
-  /**
-   * Merges a change into the pending batch. `origin` tells which HomeKit write (a scene, or Siri
-   * setting several characteristics, is one write) each field came from, so a subclass can tell a
-   * field of the same write from one of a later, separate action. By default a later value
-   * replaces an earlier one field by field.
-   */
-  protected mergeChange(pending: TChange, incoming: TChange, origin: ChangeOrigin<TChange>): void {
-    void origin;
-    Object.assign(pending, incoming);
-  }
 
   /** Turns one batch of HomeKit writes into client calls. An empty plan sends nothing. */
   protected abstract planWrite(change: TChange, fieldWriteIds: ReadonlyMap<string, number>): PlannedWrite<TUnit>;
@@ -270,10 +251,7 @@ export abstract class UnitAccessory<TUnit extends MelCloudUnit, TChange extends 
     const pending = this.pendingWrite;
     if (pending) {
       const writeId = this.currentWriteId();
-      this.mergeChange(pending.change, change, {
-        writeId,
-        writeIdOf: (field) => pending.fieldWriteIds.get(field),
-      });
+      Object.assign(pending.change, change);
       for (const field of Object.keys(change)) {
         pending.fieldWriteIds.set(field, writeId);
       }

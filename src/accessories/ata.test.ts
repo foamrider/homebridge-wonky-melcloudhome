@@ -950,3 +950,80 @@ describe("fan review regressions", () => {
     }
   });
 });
+
+
+describe("complete fan write precedence", () => {
+  test("Auto and a slider in a later write retain an earlier climate Off", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    for (const reverse of [false, true]) {
+      const { heaterCooler, fan, C, client, calls } = setup();
+      const release = client.hold();
+      const mode = writeCharacteristic(heaterCooler.getCharacteristic(C.TargetHeaterCoolerState), C.TargetHeaterCoolerState.COOL);
+      await settle();
+      const off = writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 0);
+      await settle();
+      const actions = [
+        () => writeCharacteristic(required(fan).getCharacteristic(C.TargetFanState), C.TargetFanState.AUTO),
+        () => writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60),
+      ];
+      const writes = (reverse ? actions.reverse() : actions).map((action) => action());
+      await settle();
+      release();
+      await mode;
+      t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+      await Promise.all([off, ...writes]);
+      assert.deepEqual(calls(), [["setAtaMode", "ata-1", "Cool"], ["setAtaPower", "ata-1", false, undefined], ["setAtaFanSpeed", "ata-1", "Auto"]]);
+    }
+  });
+
+  test("explicit Manual or Fan On wins over zero in either characteristic order", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    for (const active of [false, true]) {
+      for (const reverse of [false, true]) {
+        const { fan, C, calls } = setup(ataUnit({ power: false, operationMode: "Cool", setFanSpeed: "Auto" }));
+        const actions = [
+          () => writeCharacteristic(required(fan).getCharacteristic(active ? C.Active : C.TargetFanState), active ? C.Active.ACTIVE : C.TargetFanState.MANUAL),
+          () => writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0),
+        ];
+        const writes = (reverse ? actions.reverse() : actions).map((action) => action());
+        await settle();
+        t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+        await Promise.all(writes);
+        assert.deepEqual(calls(), [...(active ? [["setAtaPower", "ata-1", true, "Cool"]] : []), ["setAtaFanSpeed", "ata-1", "Three"]]);
+      }
+    }
+  });
+
+  test("Fan On preserves an earlier positive slider value", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { fan, C, calls } = setup(ataUnit({ setFanSpeed: "One" }));
+    const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+    await settle();
+    const on = writeCharacteristic(required(fan).getCharacteristic(C.Active), 1);
+    await settle();
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    await Promise.all([slider, on]);
+    assert.deepEqual(calls(), [["setAtaFanSpeed", "ata-1", "Three"]]);
+  });
+
+  test("loss of Auto during the quiet window rejects the action without turning off", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const { handler, fan, C, api, calls } = setup();
+    const result = hapStatusOf(writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 0));
+    await settle();
+    handler.update(ataUnit({ capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }), Date.now());
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    assert.equal(await result, api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.deepEqual(calls(), []);
+  });
+
+  test("unchanged capability polls do not change characteristic configuration", (t) => {
+    const { handler, fan, C } = setup();
+    const props = t.mock.method(required(fan).getCharacteristic(C.TargetFanState), "setProps");
+    handler.update(ataUnit(), Date.now());
+    handler.update(ataUnit(), Date.now());
+    assert.equal(props.mock.callCount(), 0);
+    handler.update(ataUnit({ capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }), Date.now());
+    assert.equal(props.mock.callCount(), 1);
+  });
+});
