@@ -232,7 +232,8 @@ export class AtaAccessory extends UnitAccessory<AtaUnit, AtaChange> {
     let manual = this.lastManualSpeed ?? this.fanSpeeds[Math.ceil(this.fanSpeeds.length / 2) - 1];
     let currentSpeed = this.unit.setFanSpeed;
     const lastSliderAction = writes.findLastIndex((write) =>
-      write.rotationSpeed !== undefined || write.fanMode === "auto" || write.fanActive === false || write.power === false);
+      write.rotationSpeed !== undefined || write.fanMode === "auto" || write.power === false ||
+      (write.fanActive === false && (write.fanAuto || write.power !== true)));
     for (const [index, original] of writes.entries()) {
       // Later slider, Auto, or Off actions supersede an earlier slider as a whole.
       // Keep independent climate and fan fields from the earlier writes.

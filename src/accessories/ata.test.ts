@@ -1174,3 +1174,22 @@ test("paired fan drag writes cancel fan power but preserve independent climate p
     }
   }
 });
+
+
+test("climate On overrides non-Auto Fan Off without cancelling an earlier slider", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  for (const reverse of [false, true]) {
+    const { heaterCooler, fan, C, calls } = setup(ataUnit({ setFanSpeed: "One", operationMode: "Cool", capabilities: ataCapabilities({ hasAutomaticFanSpeed: false }) }));
+    const slider = writeCharacteristic(required(fan).getCharacteristic(C.RotationSpeed), 60);
+    await settle();
+    const actions = [
+      () => writeCharacteristic(heaterCooler.getCharacteristic(C.Active), 1),
+      () => writeCharacteristic(required(fan).getCharacteristic(C.Active), 0),
+    ];
+    const writes = (reverse ? actions.reverse() : actions).map((action) => action());
+    await settle();
+    t.mock.timers.tick(FAN_SLIDER_QUIET_MS);
+    await Promise.all([slider, ...writes]);
+    assert.deepEqual(calls(), [["setAtaPower", "ata-1", true, "Cool"], ["setAtaFanSpeed", "ata-1", "Three"]]);
+  }
+});
